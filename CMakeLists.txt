@@ -105,12 +105,13 @@ if(_abr_disk_vhdx AND NOT WIN32)
         "the Windows virtual disk service. Build with -DABR_DISK_TARGET=windows-cross.")
 endif()
 
-# VMware: only the VDDK's headers are needed to build -- the library itself is
-# bound at run time -- so AUTO means "where the headers are". On a Windows
-# target that takes asking for, since nothing there has run against a VDDK yet.
+# VMware: only the VDDK's headers are needed to build, as the library itself
+# is bound at run time, so AUTO means "where the headers are", on Linux and
+# Windows alike. VMware's header and LibreVDDK's both pack the structures for
+# Windows themselves.
 set(_abr_disk_vddk_header "${VDDK_DIR}/include/vixDiskLib.h")
 if(ABR_DISK_WITH_VDDK STREQUAL "AUTO")
-    if(VDDK_DIR AND EXISTS "${_abr_disk_vddk_header}" AND NOT WIN32)
+    if(VDDK_DIR AND EXISTS "${_abr_disk_vddk_header}")
         set(_abr_disk_vddk TRUE)
     else()
         set(_abr_disk_vddk FALSE)

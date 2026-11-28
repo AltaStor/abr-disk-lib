@@ -15,6 +15,20 @@ constexpr const char* kLibraryName = "vixDiskLib.dll";
 
 HMODULE g_module = nullptr;
 
+// Once it runs, the VDDK loads DLLs of its own by name, its transport plugins and its vSphere access library among
+// them, and those import further DLLs of the bundle. Only the process's DLL search path reaches them, so a bundle
+// named outright has its directory put there, as a launcher puts it on LD_LIBRARY_PATH on Linux. This also takes the
+// current directory out of the search.
+bool searchDirectory(const std::wstring& directory, std::string& reason)
+{
+    if (!SetDllDirectoryW(directory.c_str())) {
+        reason = "cannot put '" + Win::narrow(directory) + "' on the DLL search path: "
+                 + Win::errorText(GetLastError());
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 const char* Vddk::Loader::libraryName()
@@ -25,16 +39,25 @@ const char* Vddk::Loader::libraryName()
 bool Vddk::Loader::open(const std::string& directory, const std::string& file, std::string& reason)
 {
     if (!file.empty()) {
-        // As for a directory below: the DLLs the file imports are looked for beside it.
-        g_module = LoadLibraryExW(Win::widen(file).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        // As for a directory below, with the file's own directory. A bare name has none to add.
+        const std::wstring path = Win::widen(file);
+        const size_t slash = path.find_last_of(L"\\/");
+        if (slash != std::wstring::npos && !searchDirectory(path.substr(0, slash), reason)) {
+            return false;
+        }
+        g_module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     } else if (directory.empty()) {
         // The standard search: beside the executable first, then PATH, which
         // is where a VDDK's bin directory is put for the programs that use it.
         g_module = LoadLibraryW(Win::widen(kLibraryName).c_str());
     } else {
         // The altered search path looks for the DLLs vixDiskLib.dll itself
-        // imports beside it, in the bundle, rather than beside the executable
-        // -- they are the bundle's own builds and it expects no others.
+        // imports beside it, in the bundle, rather than beside the executable:
+        // they are the bundle's own builds and it expects no others. The DLLs it
+        // loads later are found through the directory put on the search path.
+        if (!searchDirectory(Win::widen(directory), reason)) {
+            return false;
+        }
         const std::string path = directory + "\\" + kLibraryName;
         g_module = LoadLibraryExW(Win::widen(path).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     }
@@ -76,14 +99,16 @@ std::string Vddk::Loader::origin()
 
 const char* Vddk::Loader::searchHint()
 {
-    return "No VDDK installation was found: put its bin directory on PATH, or name it "
-           "in Vddk::ConnectParams::libraryDir.\n";
+    return "No VDDK installation is on the library search path: put vixDiskLib.dll beside the program, "
+           "or its directory on PATH; abr-vmdk-tool also takes one from ABR_VMDK_TOOL_VDDK_DIR.\n";
 }
 
+// The DLL search path goes back to the system's default with it.
 void Vddk::Loader::close()
 {
     if (g_module) {
         FreeLibrary(g_module);
         g_module = nullptr;
     }
+    SetDllDirectoryW(nullptr);
 }

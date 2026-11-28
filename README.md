@@ -13,7 +13,7 @@ It is the bottom layer of `abr-vhdx-tool`, `abr-vmdk-tool` and other utils.
 |---|---|---|---|---|---|
 | Plain file, disk or volume device | `FileDiskReader`, `FileDiskWriter` | `disk_device.h` | a path or a device (`/dev/sdb`, `\\.\PhysicalDrive2`, `\\.\E:`) | a path on an NFS mount or an SMB share | all |
 | Hyper-V VHD, VHDX, AVHDX | `Vhdx::DiskReader`, `Vhdx::DiskWriter` | `vhdx_disk.h` | a path on the host | a UNC path on an SMB 3 share, with `Vhdx::ShareCredentials` or the process's own logon | Windows |
-| VMware VMDK | `Vddk::DiskReader`, `Vddk::DiskWriter` (on a `Vddk::Session`) | `vddk_disk.h` | a `.vmdk` file | a VM's disk on an ESXi host or a vCenter (`Vddk::ConnectParams::host`) | Linux; Windows on request |
+| VMware VMDK | `Vddk::DiskReader`, `Vddk::DiskWriter` (on a `Vddk::Session`) | `vddk_disk.h` | a `.vmdk` file | a VM's disk on an ESXi host or a vCenter (`Vddk::ConnectParams::host`) | Linux, Windows |
 | VMware VMDK, no VDDK | `Soap::DiskReader`, `Soap::DiskWriter` | `soap_disk.h` | | a VM's disk on an ESXi host or a vCenter, over the vSphere SOAP API and HTTPS (vsphere-soap-lib) | Linux; Windows on request |
 
 Every class is default constructed and then `open()`ed; a failure is reported
@@ -83,8 +83,8 @@ cmake --preset windows-cross && cmake --build --preset windows-cross
 |---|---|---|---|
 | `ABR_DISK_TARGET` | `auto`, `linux`, `windows`, `windows-cross` | `auto` | `auto` is the host's own compiler, or whatever a `CMAKE_TOOLCHAIN_FILE` on the command line targets. A target the host cannot build is refused, not approximated. |
 | `ABR_DISK_WITH_VHDX` | `AUTO`, `ON`, `OFF` | `AUTO` | The Hyper-V backend. `AUTO` is on for a Windows target. `ON` for any other target is an error. |
-| `ABR_DISK_WITH_VDDK` | `AUTO`, `ON`, `OFF` | `AUTO` | The VMware backend. `AUTO` is on for a Linux target when `VDDK_DIR` has the headers; on Windows it has to be asked for. |
-| `VDDK_DIR` | a path | empty | An extracted VDDK, or the developer kit of [LibreVDDK](https://github.com/AltaStor/librevddk). Only `include/vixDiskLib.h` is needed to build: the library is bound at run time. |
+| `ABR_DISK_WITH_VDDK` | `AUTO`, `ON`, `OFF` | `AUTO` | The VMware backend. `AUTO` is on when `VDDK_DIR` has the headers, for a Linux or a Windows target. |
+| `VDDK_DIR` | a path | empty | An extracted VDDK, or the developer kit or source tree of [LibreVDDK](https://github.com/AltaStor/librevddk). Only `include/vixDiskLib.h` is needed to build: the library is bound at run time. Both headers lay the structures out for Windows themselves. |
 | `ABR_DISK_WITH_SOAP` | `AUTO`, `ON`, `OFF` | `AUTO` | The VMware backend without the VDDK. `AUTO` is on for a non-Windows target when the `vsphere-soap-lib` submodule is there; on Windows it has to be asked for. Boost and pugixml are found installed or fetched by that library. |
 | `VSPHERE_SOAP_LIB_DIR` | a path | `vsphere-soap-lib/` | Another checkout of vsphere-soap-lib. |
 | `ABR_DISK_BUILD_TESTS` | `ON`, `OFF` | `ON` standalone, `OFF` in a tool | The self-test. |
