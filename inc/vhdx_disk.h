@@ -47,6 +47,19 @@ namespace Vhdx
         std::string password;
     };
 
+    // How a disk that a restore creates is laid out. A disk that is already there keeps its own layout.
+    struct CreateOptions
+    {
+        // The block size of a dynamic disk in bytes: a power of two from 1 MiB to 256 MiB for a VHDX,
+        // 512 KiB or 2 MiB for a VHD. Zero leaves the default of the format, 32 MiB for a VHDX.
+        // A disk made with small blocks grows in small steps, so the default would make its copy larger.
+        uint32_t blockSize = 0;
+
+        // A fixed disk takes the room of its whole size when it is created, and has no blocks to size.
+        // Windows fills that room with zeros on most file systems, which takes time in proportion to the size.
+        bool fixed = false;
+    };
+
     // Whether a path names a disk on another machine: \\server\share\...,
     // or its long form \\?\UNC\server\share\.... A device path (\\.\...)
     // is not one.
@@ -99,12 +112,13 @@ namespace Vhdx
         DiskWriter();
         ~DiskWriter() override;
 
-        // Creates a dynamic disk with the image's geometry when nothing is at
+        // Creates a disk with the image's geometry when nothing is at
         // path yet -- a VHDX, or a VHD when the name ends in .vhd. keepExisting
         // refuses to create one: an incremental is applied to the disk its
         // full backup was restored to.
+        // The new disk is dynamic with the default block size unless layout says otherwise.
         bool open(const std::string& path, bool keepExisting, const DiskGeometry& image,
-                  const ShareCredentials& credentials = {});
+                  const ShareCredentials& credentials = {}, const CreateOptions& layout = {});
 
         // Whether open() created the disk.
         bool created() const { return m_created; }
@@ -128,5 +142,6 @@ namespace Vhdx
 
     std::unique_ptr<IDiskWriter> openWriter(const std::string& path, bool keepExisting,
                                             const DiskGeometry& image, bool& created,
-                                            const ShareCredentials& credentials = {});
+                                            const ShareCredentials& credentials = {},
+                                            const CreateOptions& layout = {});
 }

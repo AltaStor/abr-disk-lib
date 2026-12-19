@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cwchar>
 #include <iostream>
+#include <iterator>
 
 #include "disk_detail.h"
 #include "virtdisk_api.h"
@@ -52,6 +53,15 @@ constexpr const wchar_t* kAttachedDiskSddl = L"O:BAG:BAD:(A;;GA;;;SY)(A;;GA;;;BA
 // device appears a moment later, once Plug and Play has built it.
 constexpr DWORD kSurfaceTimeoutMs = 15000;
 constexpr DWORD kSurfacePollMs = 100;
+
+// The block sizes a dynamic disk can have: a VHDX takes any power of two in its range, a VHD one of two sizes.
+constexpr uint32_t kVhdxMinBlockSize = 1u << 20;
+constexpr uint32_t kVhdxMaxBlockSize = 256u << 20;
+constexpr uint32_t kVhdBlockSizes[] = {512u << 10, 2u << 20};
+
+// How often the creation of a fixed disk is asked how far it is, and how often it says so.
+constexpr DWORD kCreatePollMs = 500;
+constexpr DWORD kCreateReportMs = 10000;
 
 // How many changed ranges one QueryChangesVirtualDisk call may hand back. The
 // call stops early when they run out and says how far it got, so this only
@@ -164,6 +174,42 @@ const char* subtypeName(ULONG subtype)
     }
 }
 
+bool validBlockSize(ULONG deviceId, uint32_t blockSize)
+{
+    if (deviceId == VIRTUAL_STORAGE_TYPE_DEVICE_VHD) {
+        return std::find(std::begin(kVhdBlockSizes), std::end(kVhdBlockSizes), blockSize) != std::end(kVhdBlockSizes);
+    }
+    return blockSize >= kVhdxMinBlockSize && blockSize <= kVhdxMaxBlockSize && (blockSize & (blockSize - 1)) == 0;
+}
+
+// Waits for a disk that is being created and reports how far the creation is.
+// A fixed disk is filled with zeros as it is created, which takes minutes for a large one.
+DWORD waitForCreation(HANDLE disk, OVERLAPPED& pending, const std::string& path)
+{
+    DWORD sinceReport = 0;
+
+    for (;;) {
+        VIRTUAL_DISK_PROGRESS progress = {};
+        const DWORD error = virtdisk().getVirtualDiskOperationProgress(disk, &pending, &progress);
+
+        if (error != ERROR_SUCCESS) {
+            return error;
+        }
+        if (progress.OperationStatus != ERROR_IO_PENDING) {
+            return progress.OperationStatus;
+        }
+
+        if (sinceReport >= kCreateReportMs && progress.CompletionValue > 0) {
+            std::cerr << "Allocating '" << path << "': "
+                      << progress.CurrentValue * 100 / progress.CompletionValue << "% done\n";
+            sinceReport = 0;
+        }
+
+        WaitForSingleObject(pending.hEvent, kCreatePollMs);
+        sinceReport += kCreatePollMs;
+    }
+}
+
 // Both reading and writing a virtual disk go through attaching it, and the
 // attach is closed to anyone without a full administrator token. Checked up
 // front, so that a backup that cannot work says why before it opens anything.
@@ -219,7 +265,7 @@ public:
         return readGeometry();
     }
 
-    bool create(const std::string& path, const DiskGeometry& image)
+    bool create(const std::string& path, const DiskGeometry& image, const Vhdx::CreateOptions& layout)
     {
         const std::string extension = lowerExtension(path);
         ULONG deviceId = VIRTUAL_STORAGE_TYPE_DEVICE_UNKNOWN;
@@ -247,12 +293,23 @@ public:
             return false;
         }
 
+        // A fixed disk has no blocks to size, so the block size is for a dynamic disk only.
+        const uint32_t blockSize = layout.fixed ? 0 : layout.blockSize;
+
+        if (blockSize != 0 && !validBlockSize(deviceId, blockSize)) {
+            std::cerr << "Error: a " << formatName(deviceId) << " cannot have blocks of " << blockSize << " bytes; "
+                      << (deviceId == VIRTUAL_STORAGE_TYPE_DEVICE_VHD
+                              ? "a VHD takes 524288 or 2097152\n"
+                              : "a VHDX takes a power of two from 1048576 to 268435456\n");
+            return false;
+        }
+
         const uint64_t size = image.sectors * image.sectorSize;
 
         CREATE_VIRTUAL_DISK_PARAMETERS parameters = {};
         parameters.Version = CREATE_VIRTUAL_DISK_VERSION_2;
         parameters.Version2.MaximumSize = size;
-        parameters.Version2.BlockSizeInBytes = 0; // the format's default
+        parameters.Version2.BlockSizeInBytes = blockSize; // zero is the format's default
         parameters.Version2.SectorSizeInBytes = image.sectorSize;
 
         // Only a VHDX records a physical sector size of its own; anything the
@@ -264,14 +321,36 @@ public:
 
         VIRTUAL_STORAGE_TYPE storageType = {deviceId, kVendorMicrosoft};
         Win::Handle created;
+        DWORD error = ERROR_SUCCESS;
 
-        // No flags means dynamic: the file grows as the restore writes to it,
-        // like the sparse file a plain restore target is.
-        const DWORD error = virtdisk().createVirtualDisk(
-            &storageType, Win::widen(path).c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr,
-            CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &parameters, nullptr, created.put());
+        if (layout.fixed) {
+            // A fixed disk gets all its room now. The call is started and then followed,
+            // so that a long creation shows that it is going on.
+            Win::Handle done(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+            OVERLAPPED pending = {};
+            pending.hEvent = done.get();
+
+            error = virtdisk().createVirtualDisk(
+                &storageType, Win::widen(path).c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr,
+                CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION, 0, &parameters, &pending, created.put());
+            if (error == ERROR_IO_PENDING) {
+                error = waitForCreation(created.get(), pending, path);
+            }
+        } else {
+            // No flags means dynamic: the file grows as the restore writes to it,
+            // like the sparse file a plain restore target is.
+            error = virtdisk().createVirtualDisk(
+                &storageType, Win::widen(path).c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr,
+                CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &parameters, nullptr, created.put());
+        }
         if (error != ERROR_SUCCESS) {
-            created.release();
+            if (layout.fixed && created.valid()) {
+                // Nothing was at the path before, so what a failed creation left there is this run's to remove.
+                created.close();
+                DeleteFileW(Win::widen(path).c_str());
+            } else {
+                created.release();
+            }
             reportFailure("failed to create virtual disk '" + path + "' of " + std::to_string(size) + " bytes", error);
             return false;
         }
@@ -282,7 +361,12 @@ public:
         m_created = true;
         created.close();
 
-        std::cerr << "Created dynamic " << formatName(deviceId) << " '" << path << "' of " << size << " bytes\n";
+        std::cerr << "Created " << (layout.fixed ? "fixed " : "dynamic ") << formatName(deviceId) << " '" << path
+                  << "' of " << size << " bytes";
+        if (blockSize != 0) {
+            std::cerr << " with blocks of " << blockSize << " bytes";
+        }
+        std::cerr << "\n";
 
         // Reopened rather than attached through the handle the create returned,
         // which is the path every other disk takes.
@@ -846,7 +930,7 @@ Vhdx::DiskWriter::DiskWriter() = default;
 Vhdx::DiskWriter::~DiskWriter() = default;
 
 bool Vhdx::DiskWriter::open(const std::string& path, bool keepExisting, const DiskGeometry& image,
-                            const ShareCredentials& credentials)
+                            const ShareCredentials& credentials, const CreateOptions& layout)
 {
     m_impl.reset();
     m_created = false;
@@ -871,7 +955,7 @@ bool Vhdx::DiskWriter::open(const std::string& path, bool keepExisting, const Di
             std::cerr << "Error: target '" << path << "' does not exist; restore the full backup to it first\n";
             return false;
         }
-        if (!disk->create(path, image)) {
+        if (!disk->create(path, image, layout)) {
             return false;
         }
         isNew = true;
@@ -907,12 +991,12 @@ std::unique_ptr<IDiskReader> Vhdx::openReader(const std::string& path, const std
 
 std::unique_ptr<IDiskWriter> Vhdx::openWriter(const std::string& path, bool keepExisting,
                                               const DiskGeometry& image, bool& created,
-                                              const ShareCredentials& credentials)
+                                              const ShareCredentials& credentials, const CreateOptions& layout)
 {
     created = false;
 
     auto writer = std::make_unique<DiskWriter>();
-    if (!writer->open(path, keepExisting, image, credentials)) {
+    if (!writer->open(path, keepExisting, image, credentials, layout)) {
         return nullptr;
     }
     created = writer->created();

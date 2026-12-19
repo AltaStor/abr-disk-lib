@@ -34,6 +34,7 @@ namespace VirtDisk
     X(detachVirtualDisk,          DetachVirtualDisk,          Required)     \
     X(getVirtualDiskPhysicalPath, GetVirtualDiskPhysicalPath, Required)     \
     X(getVirtualDiskInformation,  GetVirtualDiskInformation,  Required)     \
+    X(getVirtualDiskOperationProgress, GetVirtualDiskOperationProgress, Required) \
     X(queryChangesVirtualDisk,    QueryChangesVirtualDisk,    Optional)
 
     //
