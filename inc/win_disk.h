@@ -19,6 +19,12 @@ namespace Win
     // some file system, and how many bytes the device holds if it is.
     bool deviceSize(HANDLE handle, uint64_t& size);
 
+    // The parts of a disk device that have blocks allocated, for a virtual or a
+    // thin disk that can tell: a virtual disk answers for its whole chain of
+    // parents. The rest of the disk reads as zeros. Whatever the answer leaves
+    // open counts as allocated. Returns false when the disk does not tell.
+    bool allocatedRanges(const std::string& path, uint64_t size, std::vector<ByteRange>& ranges);
+
     //
     // Raw access to a disk or a volume: \\.\PhysicalDrive2, \\.\E:, or the disk
     // a virtual disk is attached as.

@@ -531,16 +531,24 @@ public:
             return true;
         }
 
-        // A full backup reads the whole disk. The virtual disk service has no call that
-        // lists what a disk has allocated -- change tracking only answers relative
-        // to an earlier id -- and working it out from the image would mean reading
-        // VHDX and VHD structures, and every parent of a differencing chain, behind
-        // the service's back. 
-        // Unallocated blocks read as zeros, and backuplib drops zeroed blocks rather than
-        // storing them, so they cost time but no space.
-        if (m_virtualSize > 0) {
-            ranges.push_back({0, m_virtualSize});
+        if (m_virtualSize == 0) {
+            return true;
         }
+
+        // A full backup reads what the disk has allocated, which the attached disk
+        // tells for itself and its parents. One that does not tell is read whole:
+        // unallocated blocks read as zeros and are not stored, so they cost time alone.
+        if (!Win::allocatedRanges(m_devicePath, m_virtualSize, ranges)) {
+            std::cerr << "'" << m_path << "' does not tell which of its blocks are allocated, so all of it is read\n";
+            ranges.assign(1, {0, m_virtualSize});
+            return true;
+        }
+
+        uint64_t allocated = 0;
+        for (const auto& range : ranges) {
+            allocated += range.length;
+        }
+        std::cerr << "'" << m_path << "' has " << allocated << " of " << m_virtualSize << " bytes allocated\n";
         return true;
     }
 
@@ -702,6 +710,7 @@ private:
         if (!m_disk.adopt(std::move(handle), path, !m_readOnly)) {
             return false;
         }
+        m_devicePath = path;
 
         // Every offset the copy uses is an offset into the virtual disk, so the
         // device has to be that disk byte for byte.
@@ -756,6 +765,7 @@ private:
     }
 
     std::string m_path;
+    std::string m_devicePath;
     bool m_readOnly = true;
 
     Win::Handle m_handle;

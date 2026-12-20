@@ -9,6 +9,7 @@
 
 #include <winioctl.h>
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 
@@ -41,6 +42,59 @@ struct SetDiskAttributes {
 static_assert(sizeof(GetDiskAttributes) == 16, "GET_DISK_ATTRIBUTES layout");
 static_assert(sizeof(SetDiskAttributes) == 40, "SET_DISK_ATTRIBUTES layout");
 
+// The question which slabs of a disk are allocated, and the head of its answer. A slab is the unit a disk allocates in,
+// the block size of a virtual disk.
+constexpr DWORD kIoctlManageDataSetAttributes =
+    CTL_CODE(IOCTL_STORAGE_BASE, 0x0501, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+constexpr DWORD kDsmActionAllocation = 0x80000005;
+
+struct AllocationQuery {
+    DWORD Size;
+    DWORD Action;
+    DWORD Flags;
+    DWORD ParameterBlockOffset;
+    DWORD ParameterBlockLength;
+    DWORD DataSetRangesOffset;
+    DWORD DataSetRangesLength;
+    DWORD Padding;
+    DWORDLONG StartingOffset;
+    DWORDLONG LengthInBytes;
+};
+
+struct ManageDataSetOutput {
+    DWORD Size;
+    DWORD Action;
+    DWORD Flags;
+    DWORD OperationStatus;
+    DWORD ExtendedError;
+    DWORD TargetDetailedError;
+    DWORD ReservedStatus;
+    DWORD OutputBlockOffset;
+    DWORD OutputBlockLength;
+};
+
+struct ProvisioningState {
+    DWORD Size;
+    DWORD Version;
+    DWORDLONG SlabSizeInBytes;
+    DWORD SlabOffsetDeltaInBytes;
+    DWORD SlabAllocationBitMapBitCount;
+    DWORD SlabAllocationBitMapLength;
+};
+
+static_assert(sizeof(AllocationQuery) == 48, "DEVICE_MANAGE_DATA_SET_ATTRIBUTES with one range layout");
+static_assert(sizeof(ManageDataSetOutput) == 36, "DEVICE_MANAGE_DATA_SET_ATTRIBUTES_OUTPUT layout");
+static_assert(offsetof(ProvisioningState, SlabAllocationBitMapLength) == 24,
+              "DEVICE_DATA_SET_LB_PROVISIONING_STATE layout");
+
+// The bitmap follows the fixed part of the state, with no padding in between.
+constexpr size_t kBitmapOffset = 28;
+
+// How much of a disk one question is about, and the room for its answer. Windows refuses a question whose answer does
+// not fit, so the room is four times what the smallest slab, 512 KiB, takes for it.
+constexpr uint64_t kAllocationQuestionSize = uint64_t{1} << 40;
+constexpr size_t kAllocationAnswerSize = 1024 * 1024;
+
 // Buffers are allocated in whole megabytes, so the copy loops' 4 MiB chunks and
 // the few sizes around them share one allocation instead of each growing it.
 constexpr uint32_t kBufferGranularity = 1024 * 1024;
@@ -67,6 +121,18 @@ bool isVolume(HANDLE handle)
     VOLUME_DISK_EXTENTS extents = {};
     return query(handle, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, extents)
         || GetLastError() == ERROR_MORE_DATA;
+}
+
+void addRange(std::vector<ByteRange>& ranges, uint64_t begin, uint64_t end)
+{
+    if (begin >= end) {
+        return;
+    }
+    if (!ranges.empty() && ranges.back().offset + ranges.back().length == begin) {
+        ranges.back().length += end - begin;
+    } else {
+        ranges.push_back({begin, end - begin});
+    }
 }
 
 bool setOffline(HANDLE handle, bool offline)
@@ -108,6 +174,74 @@ bool Win::deviceSize(HANDLE handle, uint64_t& size)
         return false;
     }
     size = static_cast<uint64_t>(length.Length.QuadPart);
+    return true;
+}
+
+bool Win::allocatedRanges(const std::string& path, uint64_t size, std::vector<ByteRange>& ranges)
+{
+    ranges.clear();
+
+    // The control code asks for a handle that may write, though this action only
+    // reads, so it gets one of its own that is closed with the answer.
+    Handle handle;
+    if (openDevice(path, true, handle) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    std::vector<uint8_t> answer(kAllocationAnswerSize);
+    std::vector<ByteRange> found;
+    uint64_t offset = 0;
+
+    while (offset < size) {
+        AllocationQuery question = {};
+        question.Size = offsetof(AllocationQuery, Padding);
+        question.Action = kDsmActionAllocation;
+        question.DataSetRangesOffset = offsetof(AllocationQuery, StartingOffset);
+        question.DataSetRangesLength = sizeof(question) - offsetof(AllocationQuery, StartingOffset);
+        question.StartingOffset = offset;
+        question.LengthInBytes = std::min(size - offset, kAllocationQuestionSize);
+
+        DWORD bytes = 0;
+        if (!DeviceIoControl(handle.get(), kIoctlManageDataSetAttributes, &question, sizeof(question),
+                             answer.data(), static_cast<DWORD>(answer.size()), &bytes, nullptr)) {
+            return false;
+        }
+
+        ManageDataSetOutput head = {};
+        ProvisioningState state = {};
+        if (bytes < sizeof(head)) {
+            return false;
+        }
+        std::memcpy(&head, answer.data(), sizeof(head));
+        if (head.OperationStatus != ERROR_SUCCESS || head.OutputBlockOffset < sizeof(head)
+            || static_cast<uint64_t>(head.OutputBlockOffset) + kBitmapOffset > bytes) {
+            return false;
+        }
+        std::memcpy(&state, answer.data() + head.OutputBlockOffset, kBitmapOffset);
+
+        const uint8_t* pBitmap = answer.data() + head.OutputBlockOffset + kBitmapOffset;
+        const uint64_t slab = state.SlabSizeInBytes;
+        const uint64_t bits = std::min<uint64_t>(state.SlabAllocationBitMapBitCount,
+                                                 (bytes - head.OutputBlockOffset - kBitmapOffset) * uint64_t{8});
+        if (slab == 0 || bits == 0) {
+            break;
+        }
+
+        // The first slab may begin after the offset asked about.
+        uint64_t begin = std::min(offset + state.SlabOffsetDeltaInBytes, size);
+        addRange(found, offset, begin);
+        for (uint64_t bit = 0; bit < bits && begin < size; ++bit) {
+            const uint64_t end = slab < size - begin ? begin + slab : size;
+            if (pBitmap[bit / 8] & (1u << (bit % 8))) {
+                addRange(found, begin, end);
+            }
+            begin = end;
+        }
+        offset = begin;
+    }
+
+    addRange(found, offset, size);
+    ranges.swap(found);
     return true;
 }
 
