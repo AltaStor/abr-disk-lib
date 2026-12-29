@@ -113,6 +113,7 @@ namespace Vddk
 
         const DiskGeometry& geometry() const override;
         bool dataRanges(std::vector<ByteRange>& ranges) override;
+        bool changeIdRefused() const override;
         bool read(uint64_t offset, uint32_t length, void* pBuf) override;
 
     private:

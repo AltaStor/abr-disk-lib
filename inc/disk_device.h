@@ -39,6 +39,12 @@ public:
     // blocks where it can say which those are; the whole extent otherwise.
     virtual bool dataRanges(std::vector<ByteRange>& ranges) = 0;
 
+    // Whether the open or dataRanges() failed because the hypervisor refused
+    // the change tracking id: it cannot tell what changed since, and only
+    // a full backup starts a new chain.
+    // False where the backend cannot tell that apart.
+    virtual bool changeIdRefused() const { return false; }
+
     virtual bool read(uint64_t offset, uint32_t length, void* pBuf) = 0;
 };
 

@@ -195,6 +195,7 @@ void testBackends()
     Vddk::Session session;
     Vddk::DiskReader reader;
     CHECK(!reader.open(session, "[datastore] vm/vm.vmdk"));
+    CHECK(!reader.changeIdRefused());
 #else
     CHECK(!Disk::hasVddk());
 #endif
@@ -221,6 +222,7 @@ void testBackends()
     params.vm = "vm-1";
     CHECK(!soapReader.open(params, "dir/disk.vmdk"));      // no datastore
     CHECK(!soapReader.open(params, "[ds] "));              // no file
+    CHECK(!soapReader.changeIdRefused());
     CHECK(!soapWriter.open(params, "dir/disk.vmdk", 4096)); // neither a name nor a path
 
     params.vm.clear();

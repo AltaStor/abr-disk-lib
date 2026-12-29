@@ -30,7 +30,9 @@ namespace Vddk::Vadp
     // `capacityBytes` so that every one of them can be read through the VDDK as it stands.
     //
     // A disk without changed block tracking, such as one of a VM with CBT off or an RDM, fails with the reason.
-    // A failure is reported on std::cerr behind "Error: ".
+    // A failure is reported on std::cerr behind "Error: ", and `changeIdRefused` says whether it was vSphere
+    // refusing `changeId`, since the disk's tracking was reset or the id is not one of this disk.
     bool queryChangedAreas(const ConnectParams& params, const std::string& diskPath, const std::string& changeId,
-                           uint32_t sectorSize, uint64_t capacityBytes, std::vector<ByteRange>& ranges);
+                           uint32_t sectorSize, uint64_t capacityBytes, std::vector<ByteRange>& ranges,
+                           bool& changeIdRefused);
 }

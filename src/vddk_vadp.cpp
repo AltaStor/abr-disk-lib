@@ -90,8 +90,9 @@ void appendArea(std::vector<ByteRange>& ranges, const Extent& area, uint32_t sec
 
 bool Vddk::Vadp::queryChangedAreas(const ConnectParams& params, const std::string& diskPath,
                                    const std::string& changeId, uint32_t sectorSize, uint64_t capacityBytes,
-                                   std::vector<ByteRange>& ranges)
+                                   std::vector<ByteRange>& ranges, bool& changeIdRefused)
 {
+    changeIdRefused = false;
     if (params.host.empty()) {
         std::cerr << "Error: a local VMDK has no changed areas to query: they come from vSphere\n";
         return false;
@@ -153,6 +154,7 @@ bool Vddk::Vadp::queryChangedAreas(const ConnectParams& params, const std::strin
     auto areas = changeId == "*" ? cbt.queryAllocatedExtents(vmRef, snapshot, disk->key, capacityBytes)
                                  : cbt.queryChangedExtents(vmRef, snapshot, disk->key, changeId, capacityBytes);
     if (!areas) {
+        changeIdRefused = areas.error().code() == VSphereSoap::ErrorCode::ChangeIdRefused;
         return failed("failed to query the changed areas of '" + diskPath + "' through the vSphere API",
                       areas.error());
     }

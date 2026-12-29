@@ -53,6 +53,9 @@ to a VM or placed at a datastore path. [soap_disk.h](inc/soap_disk.h) has the de
 `QueryChangedDiskAreas` over vsphere-soap-lib with the session's own host, credentials, VM and snapshot. That takes
 a build with the SOAP backend too, and a remote disk: a local VMDK has no incrementals.
 
+Both VMware readers tell with `changeIdRefused()`, after a failed `open()` or `dataRanges()`, that vSphere cannot say
+what changed since the change id. Another try does not help then, and a full backup does.
+
 `Nbd::` reads an NBD export through libnbd, over one connection. An incremental reads the blocks of a QEMU dirty
 bitmap (`qemu:dirty-bitmap:<name>`), and an export without that bitmap is an error rather than a full read. A full
 read skips what `base:allocation` reports as reading zero, and reads the whole disk when the server has no allocation

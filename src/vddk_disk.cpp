@@ -137,6 +137,8 @@ public:
         return queryChangedAreas(ranges);
     }
 
+    bool changeIdRefused() const override { return m_changeIdRefused; }
+
     bool read(uint64_t offset, uint32_t length, void* pBuf) override
     {
         return checkAlignment("read", offset, length)
@@ -228,7 +230,8 @@ private:
     {
 #ifdef ABR_DISK_HAVE_SOAP
         return Vddk::Vadp::queryChangedAreas(m_connect, m_diskPath, m_changeId, m_geometry.sectorSize,
-                                             m_geometry.sectors * m_geometry.sectorSize, ranges);
+                                             m_geometry.sectors * m_geometry.sectorSize, ranges,
+                                             m_changeIdRefused);
 #else
         (void)ranges;
         std::cerr << "Error: the changed areas of '" << m_diskPath << "' are queried through the vSphere SOAP API, "
@@ -243,6 +246,7 @@ private:
     DiskGeometry m_geometry;
     std::string m_diskPath;
     std::string m_changeId;
+    bool m_changeIdRefused = false;
     uint64_t m_queryChunkSize;
 };
 
@@ -392,6 +396,8 @@ bool Vddk::DiskReader::open(Session& session, const std::string& diskPath,
 }
 
 ABR_DISK_FORWARD_READER(Vddk::DiskReader)
+
+bool Vddk::DiskReader::changeIdRefused() const { return m_impl && m_impl->changeIdRefused(); }
 
 Vddk::DiskWriter::DiskWriter() = default;
 Vddk::DiskWriter::~DiskWriter() = default;

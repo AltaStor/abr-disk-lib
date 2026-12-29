@@ -167,6 +167,7 @@ Soap::DiskReader::~DiskReader() = default;
 bool Soap::DiskReader::open(const ConnectParams& params, const std::string& diskPath, const std::string& changeId)
 {
     m_impl.reset();
+    m_changeIdRefused = false;
     if (!checkConnection(params)) {
         return false;
     }
@@ -186,6 +187,7 @@ bool Soap::DiskReader::open(const ConnectParams& params, const std::string& disk
     auto disk = VSphereSoap::VmwareSoapDisk::open(library, VSphereSoap::VmLocator::byMoref(vmMoref(params.vm)),
                                                   VSphereSoap::DiskSelector::byDatastorePath(path->relative));
     if (!disk) {
+        m_changeIdRefused = disk.error().code() == VSphereSoap::ErrorCode::ChangeIdRefused;
         return failed("failed to open '" + diskPath + "' over SOAP", disk.error());
     }
     if (!disk.value()->cbtActive() && !disk.value()->cbtUnavailableReason().empty()) {
@@ -197,6 +199,9 @@ bool Soap::DiskReader::open(const ConnectParams& params, const std::string& disk
 }
 
 ABR_DISK_FORWARD_READER(Soap::DiskReader)
+
+// The changes are asked for by the open, so there is no disk left to answer when they are refused.
+bool Soap::DiskReader::changeIdRefused() const { return m_changeIdRefused; }
 
 const std::string& Soap::DiskReader::nextChangeId() const
 {
