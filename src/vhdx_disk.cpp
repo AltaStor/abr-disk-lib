@@ -50,9 +50,13 @@ constexpr ULONG kSubtypeDifferencing = 4;
 constexpr const wchar_t* kAttachedDiskSddl = L"O:BAG:BAD:(A;;GA;;;SY)(A;;GA;;;BA)";
 
 // The attach returns once the virtual disk service has the disk, and the disk
-// device appears a moment later, once Plug and Play has built it.
+// device may appear a moment later: Plug and Play has to build it first.
 constexpr DWORD kSurfaceTimeoutMs = 15000;
 constexpr DWORD kSurfacePollMs = 100;
+
+// Attaches a disk as a bare device that Plug and Play never sees, so that Windows finds no volumes on it to mount.
+// It is ATTACH_VIRTUAL_DISK_FLAG_NON_PNP in the virtdisk.h of newer SDKs, which MinGW-w64's does not have.
+constexpr auto kAttachNonPnp = static_cast<ATTACH_VIRTUAL_DISK_FLAG>(0x00000040);
 
 // The block sizes a dynamic disk can have: a VHDX takes any power of two in its range, a VHD one of two sizes.
 constexpr uint32_t kVhdxMinBlockSize = 1u << 20;
@@ -76,6 +80,10 @@ const char* const kInUseForBackup =
 const char* const kInUseForRestore =
     "The disk is in use -- is its virtual machine running? A disk can only be restored\n"
     "to while nothing else has it open.\n";
+
+const char* const kCannotKeepUnmounted =
+    "This version of Windows may be too old to attach a disk without mounting the file\n"
+    "systems on it, which would change them. Restore the whole chain to a new disk instead.\n";
 
 // The virtual disk entry points, bound by VirtDisk::loadLibrary. Nothing in
 // this file may call through them before openReader or openWriter has done so.
@@ -473,13 +481,23 @@ public:
         // No drive letters, since nothing on the disk is meant to be browsed.
         // Not permanent either: the attachment lasts as long as the handle does,
         // so a run that is killed outright leaves no disk attached behind it.
-        auto flags = ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER;
-        if (m_readOnly) {
-            flags = static_cast<ATTACH_VIRTUAL_DISK_FLAG>(flags | ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY);
-        }
+        //
+        // A disk to write to is hidden from Plug and Play as well.
+        // Windows would mount the guest's file systems before the disk can be taken offline, and a mount writes to them:
+        // an NTFS volume then differs from the backup in blocks the restore never wrote.
+        const auto base = ATTACH_VIRTUAL_DISK_FLAG_NO_DRIVE_LETTER;
+        const auto flags = static_cast<ATTACH_VIRTUAL_DISK_FLAG>(
+            base | (m_readOnly ? ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY : kAttachNonPnp));
 
-        const DWORD error = virtdisk().attachVirtualDisk(m_handle.get(), pSecurity, flags, 0,
-                                                         &parameters, nullptr);
+        DWORD error = virtdisk().attachVirtualDisk(m_handle.get(), pSecurity, flags, 0, &parameters, nullptr);
+
+        // An older Windows turns down the flag.
+        // A disk created by this run holds nothing to mount yet, so it can do without.
+        const bool flagRefused = !m_readOnly && error == ERROR_INVALID_PARAMETER;
+        m_hidden = !m_readOnly && !flagRefused;
+        if (flagRefused && m_created) {
+            error = virtdisk().attachVirtualDisk(m_handle.get(), pSecurity, base, 0, &parameters, nullptr);
+        }
         LocalFree(pSecurity);
 
         if (error != ERROR_SUCCESS) {
@@ -489,6 +507,9 @@ public:
             // it is here that one holding the disk is found out.
             if (error == ERROR_SHARING_VIOLATION) {
                 std::cerr << (m_readOnly ? kInUseForBackup : kInUseForRestore);
+            }
+            if (flagRefused && !m_created) {
+                std::cerr << kCannotKeepUnmounted;
             }
             return false;
         }
@@ -514,6 +535,11 @@ public:
 
     bool claimForWriting()
     {
+        // No volumes are built on a hidden disk, and it has no state to be taken offline by.
+        if (m_hidden) {
+            return true;
+        }
+
         // Left offline: the disk is detached as soon as the restore is done,
         // and bringing it online first would only have Windows mount the
         // restored file systems -- and write to them -- on the way out.
@@ -770,6 +796,7 @@ private:
 
     Win::Handle m_handle;
     bool m_attached = false;
+    bool m_hidden = false;
     Win::RawDisk m_disk;
 
     DiskGeometry m_geometry;

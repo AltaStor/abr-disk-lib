@@ -102,9 +102,9 @@ namespace Vhdx
     //
     // A virtual disk opened for a restore.
     //
-    // The disk is left offline and is detached by finish(), so that Windows
-    // never mounts -- and writes to -- the restored file systems. One this
-    // object created and did not finish() is removed again when it goes.
+    // The disk is attached hidden from Plug and Play and detached by finish().
+    // Windows would otherwise mount the file systems on it, old or restored, and write to them.
+    // A disk this object created and did not finish() is removed again when it goes.
     //
     class DiskWriter final : public IDiskWriter
     {
