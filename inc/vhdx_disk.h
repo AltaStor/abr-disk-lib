@@ -81,17 +81,20 @@ namespace Vhdx
         // changeId selects resilient change tracking: a change id restricts
         // the reader's ranges to what changed since the disk had that id;
         // empty reads the whole disk.
-        bool open(const std::string& path, const std::string& changeId = {},
-                  const ShareCredentials& credentials = {});
+        Disk::Error open(const std::string& path, const std::string& changeId = {},
+                         const ShareCredentials& credentials = {});
+
+        void setStopToken(std::stop_token token) override;
 
         // Filled in by open().
         const DiskProperties& properties() const { return m_properties; }
 
         const DiskGeometry& geometry() const override;
-        bool dataRanges(std::vector<ByteRange>& ranges) override;
-        bool read(uint64_t offset, uint32_t length, void* pBuf) override;
+        Disk::Error dataRanges(std::vector<ByteRange>& ranges) override;
+        Disk::Error read(uint64_t offset, uint32_t length, void* pBuf) override;
 
     private:
+        std::stop_token m_stop;
         // Declared ahead of the disk so that it outlives it: the disk is
         // detached, and one that was not finished deleted, over the connection.
         std::shared_ptr<void> m_share;
@@ -117,31 +120,39 @@ namespace Vhdx
         // refuses to create one: an incremental is applied to the disk its
         // full backup was restored to.
         // The new disk is dynamic with the default block size unless layout says otherwise.
-        bool open(const std::string& path, bool keepExisting, const DiskGeometry& image,
-                  const ShareCredentials& credentials = {}, const CreateOptions& layout = {});
+        Disk::Error open(const std::string& path, bool keepExisting, const DiskGeometry& image,
+                         const ShareCredentials& credentials = {}, const CreateOptions& layout = {});
+
+        void setStopToken(std::stop_token token) override;
 
         // Whether open() created the disk.
         bool created() const { return m_created; }
 
         const DiskGeometry& geometry() const override;
-        bool setImageSize(uint64_t byteSize) override;
-        bool write(uint64_t offset, uint32_t length, const void* pBuf) override;
-        bool finish() override;
+        Disk::Error setImageSize(uint64_t byteSize) override;
+        Disk::Error write(uint64_t offset, uint32_t length, const void* pBuf) override;
+
+        // Nothing is written to the part of a created disk that no write has reached yet, so its blocks
+        // stay unallocated. A disk that was there before gets zeros.
+        Disk::Error writeZeros(uint64_t offset, uint64_t length) override;
+
+        Disk::Error finish() override;
 
     private:
+        std::stop_token m_stop;
         std::shared_ptr<void> m_share;
         std::unique_ptr<IDiskWriter> m_impl;
         bool m_created = false;
     };
 
-    // The two classes above, opened; null when the open failed. `properties`
-    // and `created` are what the classes' own accessors answer.
+    // The two classes above, opened; null, with the reason in `error`, when the open failed.
+    // `properties` and `created` are what the classes' own accessors answer.
     std::unique_ptr<IDiskReader> openReader(const std::string& path, const std::string& changeId,
-                                            DiskProperties& properties,
+                                            DiskProperties& properties, Disk::Error& error,
                                             const ShareCredentials& credentials = {});
 
     std::unique_ptr<IDiskWriter> openWriter(const std::string& path, bool keepExisting,
-                                            const DiskGeometry& image, bool& created,
+                                            const DiskGeometry& image, bool& created, Disk::Error& error,
                                             const ShareCredentials& credentials = {},
                                             const CreateOptions& layout = {});
 }

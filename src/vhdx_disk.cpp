@@ -22,7 +22,6 @@
 #include <cctype>
 #include <cstring>
 #include <cwchar>
-#include <iostream>
 #include <iterator>
 
 #include "disk_detail.h"
@@ -31,6 +30,8 @@
 #include "win_util.h"
 
 namespace {
+
+using Disk::ErrorCode;
 
 // virtdisk.h declares these through DEFINE_GUID, which only defines them in a
 // translation unit that includes initguid.h first -- and then in every one
@@ -75,27 +76,31 @@ constexpr ULONG kRangesPerQuery = 4096;
 const char* const kInUseForBackup =
     "The disk is in use, most likely by a running virtual machine. Back up a checkpoint\n"
     "of the VM instead: once it has one, the disk the checkpoint refers to is no longer\n"
-    "written to and can be read while the VM runs.\n";
+    "written to and can be read while the VM runs.";
 
 const char* const kInUseForRestore =
     "The disk is in use -- is its virtual machine running? A disk can only be restored\n"
-    "to while nothing else has it open.\n";
+    "to while nothing else has it open.";
 
 const char* const kCannotKeepUnmounted =
     "This version of Windows may be too old to attach a disk without mounting the file\n"
-    "systems on it, which would change them. Restore the whole chain to a new disk instead.\n";
+    "systems on it, which would change them. Restore the whole chain to a new disk instead.";
+
+const char* const kChangeIdLost =
+    "A change id is only good for the disk that issued it, and only as\n"
+    "long as its tracking lasts: a disk that was moved, merged or\n"
+    "replaced starts over. Take a full backup to start a new chain.";
+
+const char* const kOtherAccount =
+    "This host is already connected to that server under another account;\n"
+    "disconnect it first ('net use'), or leave the credentials out to use\n"
+    "the connection that is there.";
 
 // The virtual disk entry points, bound by VirtDisk::loadLibrary. Nothing in
 // this file may call through them before openReader or openWriter has done so.
 const VirtDisk::Api& virtdisk()
 {
     return VirtDisk::api();
-}
-
-// virtdisk.dll hands its failures back as the return value, not through GetLastError.
-void reportFailure(const std::string& what, DWORD error)
-{
-    std::cerr << "Error: " << what << ": " << Win::errorText(error) << "\n";
 }
 
 std::string lowerExtension(const std::string& path)
@@ -192,9 +197,11 @@ bool validBlockSize(ULONG deviceId, uint32_t blockSize)
 
 // Waits for a disk that is being created and reports how far the creation is.
 // A fixed disk is filled with zeros as it is created, which takes minutes for a large one.
-DWORD waitForCreation(HANDLE disk, OVERLAPPED& pending, const std::string& path)
+// A stop asks Windows to give the creation up, and is over when Windows has done so: until then `pending` is in use.
+DWORD waitForCreation(HANDLE disk, OVERLAPPED& pending, const std::string& path, const std::stop_token& stop)
 {
     DWORD sinceReport = 0;
+    bool stopping = false;
 
     for (;;) {
         VIRTUAL_DISK_PROGRESS progress = {};
@@ -207,9 +214,14 @@ DWORD waitForCreation(HANDLE disk, OVERLAPPED& pending, const std::string& path)
             return progress.OperationStatus;
         }
 
+        if (stop.stop_requested() && !stopping) {
+            stopping = true;
+            CancelIoEx(disk, &pending);
+        }
+
         if (sinceReport >= kCreateReportMs && progress.CompletionValue > 0) {
-            std::cerr << "Allocating '" << path << "': "
-                      << progress.CurrentValue * 100 / progress.CompletionValue << "% done\n";
+            Disk::Detail::info("Allocating '" + path + "': "
+                               + std::to_string(progress.CurrentValue * 100 / progress.CompletionValue) + "% done");
             sinceReport = 0;
         }
 
@@ -221,14 +233,15 @@ DWORD waitForCreation(HANDLE disk, OVERLAPPED& pending, const std::string& path)
 // Both reading and writing a virtual disk go through attaching it, and the
 // attach is closed to anyone without a full administrator token. Checked up
 // front, so that a backup that cannot work says why before it opens anything.
-bool checkElevated(const std::string& path)
+Disk::Error checkElevated(const std::string& path)
 {
     if (Win::isElevated()) {
-        return true;
+        return {};
     }
-    std::cerr << "Error: '" << path << "' has to be attached to be read or written, "
-              << "which needs an elevated (administrator) process\n";
-    return false;
+    return Disk::Error(ErrorCode::IoError,
+                       "'" + path + "' has to be attached to be read or written, "
+                       "which needs an elevated (administrator) process",
+                       ERROR_ELEVATION_REQUIRED);
 }
 
 class VirtualDisk : public IDiskReader, public IDiskWriter
@@ -236,7 +249,9 @@ class VirtualDisk : public IDiskReader, public IDiskWriter
 public:
     ~VirtualDisk() override { release(); }
 
-    bool open(const std::string& path, bool readOnly)
+    void setStopToken(std::stop_token token) override { m_stop = std::move(token); }
+
+    Disk::Error open(const std::string& path, bool readOnly)
     {
         m_path = path;
         m_readOnly = readOnly;
@@ -255,25 +270,22 @@ public:
         parameters.Version2.GetInfoOnly = FALSE;
         parameters.Version2.ReadOnly = readOnly ? TRUE : FALSE;
 
-        const DWORD error = virtdisk().openVirtualDisk(&storageType, Win::widen(path).c_str(),
-                                                       VIRTUAL_DISK_ACCESS_NONE,
-                                                       OPEN_VIRTUAL_DISK_FLAG_NONE, &parameters,
-                                                       m_handle.put());
-        if (error != ERROR_SUCCESS) {
+        const DWORD code = virtdisk().openVirtualDisk(&storageType, Win::widen(path).c_str(),
+                                                      VIRTUAL_DISK_ACCESS_NONE,
+                                                      OPEN_VIRTUAL_DISK_FLAG_NONE, &parameters,
+                                                      m_handle.put());
+        if (code != ERROR_SUCCESS) {
             // Whatever the call left behind is not a handle to close.
             m_handle.release();
 
-            reportFailure("failed to open virtual disk '" + path + "'", error);
-            if (error == ERROR_SHARING_VIOLATION) {
-                std::cerr << (readOnly ? kInUseForBackup : kInUseForRestore);
-            }
-            return false;
+            return Win::failed("failed to open virtual disk '" + path + "'", code)
+                .withHint(code == ERROR_SHARING_VIOLATION ? inUseHint() : "");
         }
 
         return readGeometry();
     }
 
-    bool create(const std::string& path, const DiskGeometry& image, const Vhdx::CreateOptions& layout)
+    Disk::Error create(const std::string& path, const DiskGeometry& image, const Vhdx::CreateOptions& layout)
     {
         const std::string extension = lowerExtension(path);
         ULONG deviceId = VIRTUAL_STORAGE_TYPE_DEVICE_UNKNOWN;
@@ -285,31 +297,32 @@ public:
         } else {
             // Hyper-V will not attach an image to a VM under any other name, so
             // guessing would only defer the failure to a worse moment.
-            std::cerr << "Error: cannot tell from its name whether to create '" << path
-                      << "' as a VHDX or a VHD; name it .vhdx (or .vhd)\n";
-            return false;
+            return Disk::Error(ErrorCode::InvalidArgument,
+                               "cannot tell from its name whether to create '" + path
+                                   + "' as a VHDX or a VHD; name it .vhdx (or .vhd)");
         }
 
         // A VHD knows only 512-byte sectors; a VHDX knows 512 and 4096.
         if ((image.sectorSize != 512 && image.sectorSize != 4096)
             || (deviceId == VIRTUAL_STORAGE_TYPE_DEVICE_VHD && image.sectorSize != 512)) {
-            std::cerr << "Error: a " << formatName(deviceId) << " cannot hold the backup's "
-                      << image.sectorSize << "-byte sectors"
-                      << (deviceId == VIRTUAL_STORAGE_TYPE_DEVICE_VHD
-                              ? "; restore it to a .vhdx instead\n"
-                              : "\n");
-            return false;
+            return Disk::Error(ErrorCode::NotSupported,
+                               "a " + std::string(formatName(deviceId)) + " cannot hold the backup's "
+                                   + std::to_string(image.sectorSize) + "-byte sectors"
+                                   + (deviceId == VIRTUAL_STORAGE_TYPE_DEVICE_VHD
+                                          ? "; restore it to a .vhdx instead"
+                                          : ""));
         }
 
         // A fixed disk has no blocks to size, so the block size is for a dynamic disk only.
         const uint32_t blockSize = layout.fixed ? 0 : layout.blockSize;
 
         if (blockSize != 0 && !validBlockSize(deviceId, blockSize)) {
-            std::cerr << "Error: a " << formatName(deviceId) << " cannot have blocks of " << blockSize << " bytes; "
-                      << (deviceId == VIRTUAL_STORAGE_TYPE_DEVICE_VHD
-                              ? "a VHD takes 524288 or 2097152\n"
-                              : "a VHDX takes a power of two from 1048576 to 268435456\n");
-            return false;
+            return Disk::Error(ErrorCode::InvalidArgument,
+                               "a " + std::string(formatName(deviceId)) + " cannot have blocks of "
+                                   + std::to_string(blockSize) + " bytes; "
+                                   + (deviceId == VIRTUAL_STORAGE_TYPE_DEVICE_VHD
+                                          ? "a VHD takes 524288 or 2097152"
+                                          : "a VHDX takes a power of two from 1048576 to 268435456"));
         }
 
         const uint64_t size = image.sectors * image.sectorSize;
@@ -329,7 +342,7 @@ public:
 
         VIRTUAL_STORAGE_TYPE storageType = {deviceId, kVendorMicrosoft};
         Win::Handle created;
-        DWORD error = ERROR_SUCCESS;
+        DWORD code = ERROR_SUCCESS;
 
         if (layout.fixed) {
             // A fixed disk gets all its room now. The call is started and then followed,
@@ -338,20 +351,20 @@ public:
             OVERLAPPED pending = {};
             pending.hEvent = done.get();
 
-            error = virtdisk().createVirtualDisk(
+            code = virtdisk().createVirtualDisk(
                 &storageType, Win::widen(path).c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr,
                 CREATE_VIRTUAL_DISK_FLAG_FULL_PHYSICAL_ALLOCATION, 0, &parameters, &pending, created.put());
-            if (error == ERROR_IO_PENDING) {
-                error = waitForCreation(created.get(), pending, path);
+            if (code == ERROR_IO_PENDING) {
+                code = waitForCreation(created.get(), pending, path, m_stop);
             }
         } else {
             // No flags means dynamic: the file grows as the restore writes to it,
             // like the sparse file a plain restore target is.
-            error = virtdisk().createVirtualDisk(
+            code = virtdisk().createVirtualDisk(
                 &storageType, Win::widen(path).c_str(), VIRTUAL_DISK_ACCESS_NONE, nullptr,
                 CREATE_VIRTUAL_DISK_FLAG_NONE, 0, &parameters, nullptr, created.put());
         }
-        if (error != ERROR_SUCCESS) {
+        if (code != ERROR_SUCCESS) {
             if (layout.fixed && created.valid()) {
                 // Nothing was at the path before, so what a failed creation left there is this run's to remove.
                 created.close();
@@ -359,22 +372,23 @@ public:
             } else {
                 created.release();
             }
-            reportFailure("failed to create virtual disk '" + path + "' of " + std::to_string(size) + " bytes", error);
-            return false;
+            if (m_stop.stop_requested()) {
+                return Disk::Detail::cancelled();
+            }
+            return Win::failed("failed to create virtual disk '" + path + "' of " + std::to_string(size) + " bytes",
+                               code);
         }
 
         // From here on the file is this run's to remove if the restore does
         // not finish.
         m_path = path;
         m_created = true;
+        m_blank = Disk::Detail::BlankTail(true);
         created.close();
 
-        std::cerr << "Created " << (layout.fixed ? "fixed " : "dynamic ") << formatName(deviceId) << " '" << path
-                  << "' of " << size << " bytes";
-        if (blockSize != 0) {
-            std::cerr << " with blocks of " << blockSize << " bytes";
-        }
-        std::cerr << "\n";
+        Disk::Detail::info("Created " + std::string(layout.fixed ? "fixed " : "dynamic ") + formatName(deviceId) + " '"
+                           + path + "' of " + std::to_string(size) + " bytes"
+                           + (blockSize != 0 ? " with blocks of " + std::to_string(blockSize) + " bytes" : ""));
 
         // Reopened rather than attached through the handle the create returned,
         // which is the path every other disk takes.
@@ -405,20 +419,20 @@ public:
     // Works out what changed since changeId, when the disk is opened rather
     // than when the copy asks for its ranges: a change id the disk does not
     // know then fails the backup before anything is attached or written.
-    bool collectChanges(const std::string& changeId)
+    Disk::Error collectChanges(const std::string& changeId)
     {
         if (!virtdisk().queryChangesVirtualDisk) {
-            std::cerr << "Error: this version of Windows has no resilient change tracking, "
-                      << "which incremental backups need (Windows 10 1607 or Windows Server "
-                      << "2016 and later)\n";
-            return false;
+            return Disk::Error(ErrorCode::NotSupported,
+                               "this version of Windows has no resilient change tracking, "
+                               "which incremental backups need (Windows 10 1607 or Windows Server "
+                               "2016 and later)");
         }
 
         if (!m_changeTracking) {
-            std::cerr << "Error: resilient change tracking is not enabled on '" << m_path
-                      << "', so nothing can tell what changed since '" << changeId
-                      << "'; take a full backup instead\n";
-            return false;
+            return Disk::Error(ErrorCode::IoError,
+                               "resilient change tracking is not enabled on '" + m_path
+                                   + "', so nothing can tell what changed since '" + changeId
+                                   + "'; take a full backup instead");
         }
 
         const std::wstring id = Win::widen(changeId);
@@ -426,19 +440,20 @@ public:
         uint64_t offset = 0;
 
         while (offset < m_virtualSize) {
+            if (m_stop.stop_requested()) {
+                return Disk::Detail::cancelled();
+            }
             ULONG count = kRangesPerQuery;
             ULONG64 processed = 0;
 
-            const DWORD error = virtdisk().queryChangesVirtualDisk(
+            const DWORD code = virtdisk().queryChangesVirtualDisk(
                 m_handle.get(), id.c_str(), offset, m_virtualSize - offset,
                 QUERY_CHANGES_VIRTUAL_DISK_FLAG_NONE, batch.data(), &count, &processed);
-            if (error != ERROR_SUCCESS) {
-                reportFailure("failed to query what changed on '" + m_path + "' since change id '"
-                                  + changeId + "'", error);
-                std::cerr << "A change id is only good for the disk that issued it, and only as\n"
-                          << "long as its tracking lasts: a disk that was moved, merged or\n"
-                          << "replaced starts over. Take a full backup to start a new chain.\n";
-                return false;
+            if (code != ERROR_SUCCESS) {
+                return Win::failed("failed to query what changed on '" + m_path + "' since change id '"
+                                       + changeId + "'",
+                                   code)
+                    .withHint(kChangeIdLost);
             }
 
             for (ULONG i = 0; i < count; ++i) {
@@ -449,19 +464,19 @@ public:
             // here forever. Taking it for the end of the disk would quietly
             // leave the rest out of the incremental, so it is a failure.
             if (processed == 0) {
-                std::cerr << "Error: change tracking of '" << m_path << 
-                        "' stopped reporting at offset " << offset << " of " << m_virtualSize << "\n";
-                return false;
+                return Disk::Error(ErrorCode::IoError,
+                                   "change tracking of '" + m_path + "' stopped reporting at offset "
+                                       + std::to_string(offset) + " of " + std::to_string(m_virtualSize));
             }
             offset += processed;
         }
 
         mergeChanges();
         m_incremental = true;
-        return true;
+        return {};
     }
 
-    bool attach()
+    Disk::Error attach()
     {
         // Administrators hold the privilege attaching needs, but it starts out
         // disabled. Should it be missing, the attach itself says so.
@@ -470,9 +485,7 @@ public:
         PSECURITY_DESCRIPTOR pSecurity = nullptr;
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 kAttachedDiskSddl, SDDL_REVISION_1, &pSecurity, nullptr)) {
-            std::cerr << "Error: failed to build the security descriptor of the attached disk: "
-                      << Win::errorText(GetLastError()) << "\n";
-            return false;
+            return Win::failed("failed to build the security descriptor of the attached disk", GetLastError());
         }
 
         ATTACH_VIRTUAL_DISK_PARAMETERS parameters = {};
@@ -489,29 +502,25 @@ public:
         const auto flags = static_cast<ATTACH_VIRTUAL_DISK_FLAG>(
             base | (m_readOnly ? ATTACH_VIRTUAL_DISK_FLAG_READ_ONLY : kAttachNonPnp));
 
-        DWORD error = virtdisk().attachVirtualDisk(m_handle.get(), pSecurity, flags, 0, &parameters, nullptr);
+        DWORD code = virtdisk().attachVirtualDisk(m_handle.get(), pSecurity, flags, 0, &parameters, nullptr);
 
         // An older Windows turns down the flag.
         // A disk created by this run holds nothing to mount yet, so it can do without.
-        const bool flagRefused = !m_readOnly && error == ERROR_INVALID_PARAMETER;
+        const bool flagRefused = !m_readOnly && code == ERROR_INVALID_PARAMETER;
         m_hidden = !m_readOnly && !flagRefused;
         if (flagRefused && m_created) {
-            error = virtdisk().attachVirtualDisk(m_handle.get(), pSecurity, base, 0, &parameters, nullptr);
+            code = virtdisk().attachVirtualDisk(m_handle.get(), pSecurity, base, 0, &parameters, nullptr);
         }
         LocalFree(pSecurity);
 
-        if (error != ERROR_SUCCESS) {
-            reportFailure("failed to attach virtual disk '" + m_path + "'", error);
-
+        if (code != ERROR_SUCCESS) {
             // The open shares the image with a running VM, even for writing, so
             // it is here that one holding the disk is found out.
-            if (error == ERROR_SHARING_VIOLATION) {
-                std::cerr << (m_readOnly ? kInUseForBackup : kInUseForRestore);
-            }
+            std::string hint = code == ERROR_SHARING_VIOLATION ? inUseHint() : "";
             if (flagRefused && !m_created) {
-                std::cerr << kCannotKeepUnmounted;
+                hint = kCannotKeepUnmounted;
             }
-            return false;
+            return Win::failed("failed to attach virtual disk '" + m_path + "'", code).withHint(std::move(hint));
         }
         m_attached = true;
 
@@ -525,19 +534,18 @@ public:
             pathError = virtdisk().getVirtualDiskPhysicalPath(m_handle.get(), &bytes, physicalPath.data());
         }
         if (pathError != ERROR_SUCCESS) {
-            reportFailure("failed to find the disk '" + m_path + "' is attached as", pathError);
-            return false;
+            return Win::failed("failed to find the disk '" + m_path + "' is attached as", pathError);
         }
 
         physicalPath.resize(wcsnlen(physicalPath.c_str(), physicalPath.size()));
         return openAttachedDisk(Win::narrow(physicalPath));
     }
 
-    bool claimForWriting()
+    Disk::Error claimForWriting()
     {
         // No volumes are built on a hidden disk, and it has no state to be taken offline by.
         if (m_hidden) {
-            return true;
+            return {};
         }
 
         // Left offline: the disk is detached as soon as the restore is done,
@@ -548,75 +556,83 @@ public:
 
     const DiskGeometry& geometry() const override { return m_geometry; }
 
-    bool dataRanges(std::vector<ByteRange>& ranges) override
+    Disk::Error dataRanges(std::vector<ByteRange>& ranges) override
     {
         ranges.clear();
 
         if (m_incremental) {
             ranges = m_changes;
-            return true;
+            return {};
         }
 
         if (m_virtualSize == 0) {
-            return true;
+            return {};
         }
 
         // A full backup reads what the disk has allocated, which the attached disk
         // tells for itself and its parents. One that does not tell is read whole:
         // unallocated blocks read as zeros and are not stored, so they cost time alone.
         if (!Win::allocatedRanges(m_devicePath, m_virtualSize, ranges)) {
-            std::cerr << "'" << m_path << "' does not tell which of its blocks are allocated, so all of it is read\n";
+            Disk::Detail::info("'" + m_path + "' does not tell which of its blocks are allocated, so all of it is read");
             ranges.assign(1, {0, m_virtualSize});
-            return true;
+            return {};
         }
 
         uint64_t allocated = 0;
         for (const auto& range : ranges) {
             allocated += range.length;
         }
-        std::cerr << "'" << m_path << "' has " << allocated << " of " << m_virtualSize << " bytes allocated\n";
-        return true;
+        Disk::Detail::info("'" + m_path + "' has " + std::to_string(allocated) + " of "
+                           + std::to_string(m_virtualSize) + " bytes allocated");
+        return {};
     }
 
-    bool read(uint64_t offset, uint32_t length, void* pBuf) override
+    Disk::Error read(uint64_t offset, uint32_t length, void* pBuf) override
     {
         return m_disk.read(offset, length, pBuf);
     }
 
-    bool write(uint64_t offset, uint32_t length, const void* pBuf) override
+    Disk::Error write(uint64_t offset, uint32_t length, const void* pBuf) override
     {
+        m_blank.wrote(offset, length);
         return m_disk.write(offset, length, pBuf);
+    }
+
+    Disk::Error writeZeros(uint64_t offset, uint64_t length) override
+    {
+        return Disk::Detail::writeZeroBuffers(*this, offset, m_blank.toWrite(offset, length), m_stop);
     }
 
     // The disk already has the geometry it was created with; a restore cannot
     // change it, and whether the two agree is the caller's to check.
-    bool setImageSize(uint64_t) override { return true; }
+    Disk::Error setImageSize(uint64_t) override { return {}; }
 
-    bool finish() override
+    Disk::Error finish() override
     {
-        if (!m_disk.flush()) {
-            return false;
+        if (Disk::Error error = m_disk.flush(); !error.ok()) {
+            return error;
         }
 
         // The restored data is in the image now. Anything that goes wrong
         // detaching it is worth a warning, but no reason to throw it away.
         m_finished = true;
         release();
-        return true;
+        return {};
     }
 
 private:
-    bool readGeometry()
+    const char* inUseHint() const { return m_readOnly ? kInUseForBackup : kInUseForRestore; }
+
+    Disk::Error readGeometry()
     {
         GET_VIRTUAL_DISK_INFO info = {};
         ULONG size = sizeof(info);
         info.Version = GET_VIRTUAL_DISK_INFO_SIZE;
 
-        const DWORD error =
+        const DWORD code =
             virtdisk().getVirtualDiskInformation(m_handle.get(), &size, &info, nullptr);
-        if (error != ERROR_SUCCESS) {
-            reportFailure("failed to query the size of virtual disk '" + m_path + "'", error);
-            return false;
+        if (code != ERROR_SUCCESS) {
+            return Win::failed("failed to query the size of virtual disk '" + m_path + "'", code);
         }
 
         m_virtualSize = info.Size.VirtualSize;
@@ -625,9 +641,9 @@ private:
         // Everything below converts between bytes and sectors by dividing, so
         // a disk that reports no sector size has to be rejected here.
         if (m_geometry.sectorSize == 0 || m_virtualSize % m_geometry.sectorSize != 0) {
-            std::cerr << "Error: virtual disk '" << m_path << "' reports " << m_virtualSize
-                      << " bytes in " << m_geometry.sectorSize << "-byte sectors\n";
-            return false;
+            return Disk::Error(ErrorCode::InvalidFormat,
+                               "virtual disk '" + m_path + "' reports " + std::to_string(m_virtualSize)
+                                   + " bytes in " + std::to_string(m_geometry.sectorSize) + "-byte sectors");
         }
         m_geometry.sectors = m_virtualSize / m_geometry.sectorSize;
 
@@ -641,7 +657,7 @@ private:
         if (m_geometry.phySectorSize == 0) {
             m_geometry.phySectorSize = m_geometry.sectorSize;
         }
-        return true;
+        return {};
     }
 
     // The id comes back as a string of whatever length inside the structure,
@@ -713,28 +729,30 @@ private:
         m_changes.swap(merged);
     }
 
-    bool openAttachedDisk(const std::string& path)
+    Disk::Error openAttachedDisk(const std::string& path)
     {
         Win::Handle handle;
-        DWORD error = ERROR_SUCCESS;
+        DWORD code = ERROR_SUCCESS;
 
         for (DWORD waited = 0;; waited += kSurfacePollMs) {
-            error = Win::openDevice(path, !m_readOnly, handle);
-            if (error == ERROR_SUCCESS
-                || (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            code = Win::openDevice(path, !m_readOnly, handle);
+            if (code == ERROR_SUCCESS
+                || (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND)
                 || waited >= kSurfaceTimeoutMs) {
                 break;
+            }
+            if (m_stop.stop_requested()) {
+                return Disk::Detail::cancelled();
             }
             Sleep(kSurfacePollMs);
         }
 
-        if (error != ERROR_SUCCESS) {
-            reportFailure("failed to open '" + path + "', the disk '" + m_path + "' is attached as", error);
-            return false;
+        if (code != ERROR_SUCCESS) {
+            return Win::failed("failed to open '" + path + "', the disk '" + m_path + "' is attached as", code);
         }
 
-        if (!m_disk.adopt(std::move(handle), path, !m_readOnly)) {
-            return false;
+        if (Disk::Error error = m_disk.adopt(std::move(handle), path, !m_readOnly); !error.ok()) {
+            return error;
         }
         m_devicePath = path;
 
@@ -742,23 +760,26 @@ private:
         // device has to be that disk byte for byte.
         const DiskGeometry& device = m_disk.geometry();
         if (m_disk.size() != m_virtualSize || device.sectorSize != m_geometry.sectorSize) {
-            std::cerr << "Error: '" << m_path << "' is attached as '" << path << "', which holds "
-                      << m_disk.size() << " bytes in " << device.sectorSize
-                      << "-byte sectors, but the virtual disk holds " << m_virtualSize
-                      << " bytes in " << m_geometry.sectorSize << "-byte sectors\n";
-            return false;
+            return Disk::Error(ErrorCode::InvalidFormat,
+                               "'" + m_path + "' is attached as '" + path + "', which holds "
+                                   + std::to_string(m_disk.size()) + " bytes in "
+                                   + std::to_string(device.sectorSize)
+                                   + "-byte sectors, but the virtual disk holds " + std::to_string(m_virtualSize)
+                                   + " bytes in " + std::to_string(m_geometry.sectorSize) + "-byte sectors");
         }
 
-        std::cerr << "Virtual disk '" << m_path << "' attached " << (m_readOnly ? "read-only " : "")
-                  << "as " << path << "\n";
-        return true;
+        Disk::Detail::info("Virtual disk '" + m_path + "' attached " + (m_readOnly ? "read-only " : "") + "as "
+                           + path);
+        return {};
     }
 
     // Closes the device, detaches the disk and closes it, in that order: the
     // detach waits on nothing else holding the device.
     void release()
     {
-        m_disk.close();
+        if (const Disk::Error error = m_disk.close(); !error.ok()) {
+            Disk::Detail::warn(Disk::Detail::describe(error));
+        }
 
         if (m_attached) {
             m_attached = false;
@@ -768,8 +789,7 @@ private:
             // a moment later.
             const DWORD error = virtdisk().detachVirtualDisk(m_handle.get(), DETACH_VIRTUAL_DISK_FLAG_NONE, 0);
             if (error != ERROR_SUCCESS) {
-                std::cerr << "Warning: failed to detach virtual disk '" << m_path
-                          << "': " << Win::errorText(error) << "\n";
+                Disk::Detail::warn("failed to detach virtual disk '" + m_path + "': " + Win::errorText(error));
             }
         }
 
@@ -782,10 +802,11 @@ private:
             m_created = false;
 
             if (DeleteFileW(Win::widen(m_path).c_str())) {
-                std::cerr << "Removed the unfinished virtual disk '" << m_path << "'\n";
+                Disk::Detail::info("Removed the unfinished virtual disk '" + m_path + "'");
             } else {
-                std::cerr << "Warning: failed to remove the unfinished virtual disk '" << m_path
-                          << "': " << Win::errorText(GetLastError()) << "\n";
+                const DWORD error = GetLastError();
+                Disk::Detail::warn("failed to remove the unfinished virtual disk '" + m_path
+                                   + "': " + Win::errorText(error));
             }
         }
     }
@@ -808,6 +829,8 @@ private:
 
     bool m_created = false;
     bool m_finished = false;
+    Disk::Detail::BlankTail m_blank;
+    std::stop_token m_stop;
 };
 
 // The \\server\share a UNC path starts with, which is what a connection is made
@@ -865,7 +888,7 @@ public:
     ShareConnection(const ShareConnection&) = delete;
     ShareConnection& operator=(const ShareConnection&) = delete;
 
-    bool connect(const Vhdx::ShareCredentials& credentials)
+    Disk::Error connect(const Vhdx::ShareCredentials& credentials)
     {
         NETRESOURCEW resource = {};
         resource.dwType = RESOURCETYPE_DISK;
@@ -874,23 +897,16 @@ public:
         const std::wstring user = Win::widen(credentials.user);
         const std::wstring password = Win::widen(credentials.password);
 
-        const DWORD error = WNetAddConnection2W(&resource, password.c_str(), user.c_str(), CONNECT_TEMPORARY);
-        if (error == ERROR_SUCCESS) {
+        const DWORD code = WNetAddConnection2W(&resource, password.c_str(), user.c_str(), CONNECT_TEMPORARY);
+        if (code == ERROR_SUCCESS) {
             m_connected = true;
-            return true;
+            return {};
         }
-
-        std::cerr << "Error: failed to connect to '" << Win::narrow(m_share) << "' as '"
-                  << credentials.user << "': " << Win::errorText(error) << "\n";
 
         // Windows keeps one set of credentials per server, so a session opened
         // under another account has to go before this one can be.
-        if (error == ERROR_SESSION_CREDENTIAL_CONFLICT) {
-            std::cerr << "This host is already connected to that server under another account;\n"
-                      << "disconnect it first ('net use'), or leave the credentials out to use\n"
-                      << "the connection that is there.\n";
-        }
-        return false;
+        return Win::failed("failed to connect to '" + Win::narrow(m_share) + "' as '" + credentials.user + "'", code)
+            .withHint(code == ERROR_SESSION_CREDENTIAL_CONFLICT ? kOtherAccount : "");
     }
 
 private:
@@ -899,28 +915,44 @@ private:
 };
 
 // Connects the share a remote path is on when credentials were given for it.
-// True with `share` left empty when there is nothing to connect: a local path,
+// Succeeds with `share` left empty when there is nothing to connect: a local path,
 // or a remote one the process's own logon is to be used for.
-bool connectShare(const std::string& path, const Vhdx::ShareCredentials& credentials,
-                  std::shared_ptr<void>& share)
+Disk::Error connectShare(const std::string& path, const Vhdx::ShareCredentials& credentials,
+                         std::shared_ptr<void>& share)
 {
     share.reset();
 
     if (credentials.user.empty()) {
-        return true;
+        return {};
     }
 
     std::wstring name = shareOf(path);
     if (name.empty()) {
-        return true;
+        return {};
     }
 
     auto connection = std::make_shared<ShareConnection>(std::move(name));
-    if (!connection->connect(credentials)) {
-        return false;
+    if (Disk::Error error = connection->connect(credentials); !error.ok()) {
+        return error;
     }
     share = std::move(connection);
-    return true;
+    return {};
+}
+
+// What either direction needs before it touches a disk.
+Disk::Error prepare(const std::string& path, const Vhdx::ShareCredentials& credentials, const std::stop_token& stop,
+                    std::shared_ptr<void>& share)
+{
+    if (stop.stop_requested()) {
+        return Disk::Detail::cancelled();
+    }
+    if (Disk::Error error = checkElevated(path); !error.ok()) {
+        return error;
+    }
+    if (Disk::Error error = VirtDisk::loadLibrary(); !error.ok()) {
+        return error;
+    }
+    return connectShare(path, credentials, share);
 }
 
 } // namespace
@@ -933,32 +965,35 @@ bool Vhdx::isRemotePath(const std::string& path)
 Vhdx::DiskReader::DiskReader() = default;
 Vhdx::DiskReader::~DiskReader() = default;
 
-bool Vhdx::DiskReader::open(const std::string& path, const std::string& changeId,
-                            const ShareCredentials& credentials)
+Disk::Error Vhdx::DiskReader::open(const std::string& path, const std::string& changeId,
+                                   const ShareCredentials& credentials)
 {
     m_impl.reset();
     m_properties = {};
 
-    if (!checkElevated(path) || !VirtDisk::loadLibrary() || !connectShare(path, credentials, m_share)) {
-        return false;
+    if (Disk::Error error = prepare(path, credentials, m_stop, m_share); !error.ok()) {
+        return error;
     }
 
     auto disk = std::make_unique<VirtualDisk>();
-    if (!disk->open(path, true)) {
-        return false;
+    disk->setStopToken(m_stop);
+    if (Disk::Error error = disk->open(path, true); !error.ok()) {
+        return error;
     }
 
     disk->readProperties(m_properties);
 
-    if (!changeId.empty() && !disk->collectChanges(changeId)) {
-        return false;
+    if (!changeId.empty()) {
+        if (Disk::Error error = disk->collectChanges(changeId); !error.ok()) {
+            return error;
+        }
     }
-    if (!disk->attach()) {
-        return false;
+    if (Disk::Error error = disk->attach(); !error.ok()) {
+        return error;
     }
 
     m_impl = std::move(disk);
-    return true;
+    return {};
 }
 
 ABR_DISK_FORWARD_READER(Vhdx::DiskReader)
@@ -966,60 +1001,67 @@ ABR_DISK_FORWARD_READER(Vhdx::DiskReader)
 Vhdx::DiskWriter::DiskWriter() = default;
 Vhdx::DiskWriter::~DiskWriter() = default;
 
-bool Vhdx::DiskWriter::open(const std::string& path, bool keepExisting, const DiskGeometry& image,
-                            const ShareCredentials& credentials, const CreateOptions& layout)
+Disk::Error Vhdx::DiskWriter::open(const std::string& path, bool keepExisting, const DiskGeometry& image,
+                                   const ShareCredentials& credentials, const CreateOptions& layout)
 {
     m_impl.reset();
     m_created = false;
 
-    if (!checkElevated(path) || !VirtDisk::loadLibrary() || !connectShare(path, credentials, m_share)) {
-        return false;
+    if (Disk::Error error = prepare(path, credentials, m_stop, m_share); !error.ok()) {
+        return error;
     }
 
     auto disk = std::make_unique<VirtualDisk>();
+    disk->setStopToken(m_stop);
     bool isNew = false;
 
     const DWORD attributes = GetFileAttributesW(Win::widen(path).c_str());
 
     if (attributes == INVALID_FILE_ATTRIBUTES) {
-        const DWORD error = GetLastError();
+        const DWORD code = GetLastError();
 
-        if (error != ERROR_FILE_NOT_FOUND) {
-            std::cerr << "Error: failed to look up target '" << path << "': " << Win::errorText(error) << "\n";
-            return false;
+        if (code != ERROR_FILE_NOT_FOUND) {
+            return Win::failed("failed to look up target '" + path + "'", code);
         }
         if (keepExisting) {
-            std::cerr << "Error: target '" << path << "' does not exist; restore the full backup to it first\n";
-            return false;
+            return Disk::Error(ErrorCode::IoError,
+                               "target '" + path + "' does not exist; restore the full backup to it first", code);
         }
-        if (!disk->create(path, image, layout)) {
-            return false;
+        if (Disk::Error error = disk->create(path, image, layout); !error.ok()) {
+            return error;
         }
         isNew = true;
     } else if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
-        std::cerr << "Error: target '" << path << "' is a directory\n";
-        return false;
-    } else if (!disk->open(path, false)) {
-        return false;
+        return Disk::Error(ErrorCode::InvalidArgument, "target '" + path + "' is a directory");
+    } else if (Disk::Error error = disk->open(path, false); !error.ok()) {
+        return error;
     }
 
-    if (!disk->attach() || !disk->claimForWriting()) {
-        return false;
+    // A stop that came while the disk was created, which Windows then finished all the same.
+    if (m_stop.stop_requested()) {
+        return Disk::Detail::cancelled();
+    }
+    if (Disk::Error error = disk->attach(); !error.ok()) {
+        return error;
+    }
+    if (Disk::Error error = disk->claimForWriting(); !error.ok()) {
+        return error;
     }
 
     m_impl = std::move(disk);
     m_created = isNew;
-    return true;
+    return {};
 }
 
 ABR_DISK_FORWARD_WRITER(Vhdx::DiskWriter)
 
 std::unique_ptr<IDiskReader> Vhdx::openReader(const std::string& path, const std::string& changeId,
-                                              DiskProperties& properties,
+                                              DiskProperties& properties, Disk::Error& error,
                                               const ShareCredentials& credentials)
 {
     auto reader = std::make_unique<DiskReader>();
-    if (!reader->open(path, changeId, credentials)) {
+    error = reader->open(path, changeId, credentials);
+    if (!error.ok()) {
         return nullptr;
     }
     properties = reader->properties();
@@ -1027,13 +1069,14 @@ std::unique_ptr<IDiskReader> Vhdx::openReader(const std::string& path, const std
 }
 
 std::unique_ptr<IDiskWriter> Vhdx::openWriter(const std::string& path, bool keepExisting,
-                                              const DiskGeometry& image, bool& created,
+                                              const DiskGeometry& image, bool& created, Disk::Error& error,
                                               const ShareCredentials& credentials, const CreateOptions& layout)
 {
     created = false;
 
     auto writer = std::make_unique<DiskWriter>();
-    if (!writer->open(path, keepExisting, image, credentials, layout)) {
+    error = writer->open(path, keepExisting, image, credentials, layout);
+    if (!error.ok()) {
         return nullptr;
     }
     created = writer->created();

@@ -100,7 +100,7 @@ std::string Vddk::Loader::origin()
 const char* Vddk::Loader::searchHint()
 {
     return "No VDDK installation is on the library search path: put vixDiskLib.dll beside the program, "
-           "or its directory on PATH; abr-vmdk-tool also takes one from ABR_VMDK_TOOL_VDDK_DIR.\n";
+           "or its directory on PATH; abr-vmdk-tool also takes one from ABR_VMDK_TOOL_VDDK_DIR.";
 }
 
 // The DLL search path goes back to the system's default with it.

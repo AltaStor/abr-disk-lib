@@ -150,6 +150,10 @@ if(_abr_disk_soap AND NOT _abr_disk_soap_present)
         "ABR_DISK_WITH_SOAP=ON, but vsphere-soap-lib is not at ${VSPHERE_SOAP_LIB_DIR}.\n"
         "Run 'git submodule update --init --recursive', or name another checkout with -DVSPHERE_SOAP_LIB_DIR=")
 endif()
+if(_abr_disk_soap)
+    include("${CMAKE_CURRENT_LIST_DIR}/cmake/check-soap-version.cmake")
+    abr_disk_check_soap_version("${CMAKE_CURRENT_LIST_DIR}" "${VSPHERE_SOAP_LIB_DIR}")
+endif()
 
 # NBD: libnbd, found through pkg-config, in version 1.18 or later for nbd_block_status_64. AUTO is "on a Linux target
 # where libnbd is installed", since libnbd is packaged for Linux only. GLOBAL, because the static library hands the

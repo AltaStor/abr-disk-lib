@@ -6,7 +6,6 @@
 #include "vddk_vadp.h"
 
 #include <algorithm>
-#include <iostream>
 #include <string_view>
 
 #include <vsphere-soap/vim/CbtQuery.hpp>
@@ -15,19 +14,15 @@
 #include <vsphere-soap/vim/VimInventory.hpp>
 #include <vsphere-soap/vim/VimSession.hpp>
 
+#include "disk_detail.h"
 #include "soap_detail.h"
 
 namespace {
 
 using namespace VSphereSoap::Vim;
+using Soap::Detail::failed;
 
 constexpr uint16_t kDefaultPort = 443;
-
-bool failed(const std::string& what, const VSphereSoap::Error& error)
-{
-    std::cerr << "Error: " << what << ": " << error.message() << "\n";
-    return false;
-}
 
 // "moref=vm-12", the VDDK's spelling of a VM spec, or a bare "vm-12", to "vm-12".
 // Empty for a spec of any other form, which names nothing the vSphere API can be asked about.
@@ -88,29 +83,28 @@ void appendArea(std::vector<ByteRange>& ranges, const Extent& area, uint32_t sec
 
 } // namespace
 
-bool Vddk::Vadp::queryChangedAreas(const ConnectParams& params, const std::string& diskPath,
-                                   const std::string& changeId, uint32_t sectorSize, uint64_t capacityBytes,
-                                   std::vector<ByteRange>& ranges, bool& changeIdRefused)
+Disk::Error Vddk::Vadp::queryChangedAreas(const ConnectParams& params, const std::string& diskPath,
+                                          const std::string& changeId, uint32_t sectorSize, uint64_t capacityBytes,
+                                          const std::stop_token& stop, std::vector<ByteRange>& ranges)
 {
-    changeIdRefused = false;
     if (params.host.empty()) {
-        std::cerr << "Error: a local VMDK has no changed areas to query: they come from vSphere\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::NotSupported,
+                           "a local VMDK has no changed areas to query: they come from vSphere");
     }
     const std::string vm = vmMoref(params.vmxSpec);
     if (vm.empty()) {
-        std::cerr << "Error: the changed areas are queried through the vSphere API, which needs the VM as "
-                     "moref=<id>, not '" << params.vmxSpec << "'\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::InvalidArgument,
+                           "the changed areas are queried through the vSphere API, which needs the VM as "
+                           "moref=<id>, not '" + params.vmxSpec + "'");
     }
 
-    std::cerr << "Changed areas of disk '" << diskPath << "' are queried through the vSphere API\n";
-    Soap::Detail::routeLibraryLog();
+    Disk::Detail::info("Changed areas of disk '" + diskPath + "' are queried through the vSphere API");
 
     // The thumbprint the VDDK checks the host against is the same SHA-1 one, and replaces the chain check here too.
     HttpTransportAdapter transport(params.host, params.port == 0 ? kDefaultPort : static_cast<uint16_t>(params.port),
                                    true, params.thumbPrint);
     SoapClient soap(transport, params.host);
+    soap.setStopToken(stop);
     auto session = VimSession::open(soap, params.user, params.password);
     if (!session) {
         return failed("failed to log in to '" + params.host + "' through the vSphere API", session.error());
@@ -140,8 +134,8 @@ bool Vddk::Vadp::queryChangedAreas(const ConnectParams& params, const std::strin
         disk = findDisk(vmInfo.value().disks, diskPath);
     }
     if (!disk) {
-        std::cerr << "Error: VM '" << vm << "' has no disk with the file '" << diskPath << "'\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::InvalidArgument,
+                           "VM '" + vm + "' has no disk with the file '" + diskPath + "'");
     }
 
     // Change tracking switched off, an RDM or an independent disk would otherwise fail as an opaque fault.
@@ -154,12 +148,11 @@ bool Vddk::Vadp::queryChangedAreas(const ConnectParams& params, const std::strin
     auto areas = changeId == "*" ? cbt.queryAllocatedExtents(vmRef, snapshot, disk->key, capacityBytes)
                                  : cbt.queryChangedExtents(vmRef, snapshot, disk->key, changeId, capacityBytes);
     if (!areas) {
-        changeIdRefused = areas.error().code() == VSphereSoap::ErrorCode::ChangeIdRefused;
         return failed("failed to query the changed areas of '" + diskPath + "' through the vSphere API",
                       areas.error());
     }
     for (const Extent& area : mergeExtents(std::move(areas).value())) {
         appendArea(ranges, area, sectorSize, capacityBytes);
     }
-    return true;
+    return {};
 }

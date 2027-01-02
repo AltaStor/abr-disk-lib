@@ -3,8 +3,8 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 #
 # Reads qemu-storage-daemon exports with Nbd::DiskReader, through abr-disk-nbd-read, and checks the result against
-# what was written and against nbdinfo --map: a full read, a dirty bitmap, a missing bitmap, an NBD URI, a rate limit
-# and a discard.
+# what was written and against nbdinfo --map: a full read, a dirty bitmap, a missing bitmap, an NBD URI, a rate limit,
+# a discard, and a stop while the server answers slowly or not at all.
 #
 #   nbd-selftest.sh HELPER SCRATCH_DIR
 #
@@ -21,8 +21,9 @@ failures=0
 fail() { echo "FAILED: $*"; failures=$((failures + 1)); }
 
 cleanup() {
-    for pidfile in disk.pid copy.pid; do
-        [ -s "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null || true
+    for pidfile in disk.pid copy.pid slow.pid; do
+        # A daemon that a test has frozen is woken to take the signal.
+        [ -s "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null && kill -CONT "$(cat "$pidfile")" 2>/dev/null || true
     done
 }
 trap cleanup EXIT
@@ -114,6 +115,32 @@ if "$helper" "$PWD/copy.sock" disk - discard.raw --discard > discard.out; then
 else
     fail "discarding read"
 fi
+
+# A slow export, read-only so that it cannot discard either, which is a warning and no failure.
+qemu-storage-daemon --daemonize --pidfile slow.pid --object throttle-group,id=slow,x-bps-read=65536 \
+    --blockdev driver=file,node-name=file,filename=full.raw,read-only=on \
+    --blockdev driver=throttle,node-name=disk,throttle-group=slow,file=file,read-only=on \
+    --nbd-server addr.type=unix,addr.path=slow.sock --export type=nbd,id=export,node-name=disk,name=disk
+
+# Stops the helper half a second into a read and checks that it ended for that reason and soon.
+expect_stop() {
+    local what=$1 begun ended result=0
+    shift
+    begun=$(date +%s%N)
+    timeout 20 "$helper" "$@" --stop-after 500 > stop.out 2> stop.err || result=$?
+    ended=$(date +%s%N)
+    [ "$result" -eq 3 ] || fail "$what ended with $result instead of a stop: $(cat stop.err)"
+    grep -q 'Error: stopped on request' stop.err || fail "$what message: $(cat stop.err)"
+    [ $(((ended - begun) / 1000000)) -lt 2000 ] || fail "$what took $(((ended - begun) / 1000000)) ms to stop"
+}
+
+# The server needs a minute for the first read, the helper waits for its rate limit, and the server does not even greet.
+expect_stop "a slow read" "$PWD/slow.sock" disk - stop.raw --discard
+grep -q 'Warning: the NBD export cannot discard' stop.err || fail "no warning about the discard: $(cat stop.err)"
+expect_stop "a rate limited read" "$PWD/disk.sock" disk - stop.raw --rate 65536
+kill -STOP "$(cat disk.pid)"
+expect_stop "a connection" "$PWD/disk.sock" disk - stop.raw
+kill -CONT "$(cat disk.pid)"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed"

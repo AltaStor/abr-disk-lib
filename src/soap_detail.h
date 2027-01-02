@@ -5,11 +5,14 @@
 //
 #pragma once
 
+#include <string>
+
+#include <vsphere-soap/Error.hpp>
+
+#include "disk_error.h"
+
 namespace Soap::Detail
 {
-    // Sends vsphere-soap-lib's own log lines to std::cerr behind "Warning: " or "Note: ", never "Error: ".
-    // The library's default sink writes its errors as "Error: " lines, and the first of those is what a tool reports
-    // as the failure, while the line that says which operation failed is the caller's own.
-    // Safe to call any number of times.
-    void routeLibraryLog();
+    // An error of vsphere-soap-lib as one of this library's: "what: why", with the code that stands for the same.
+    Disk::Error failed(const std::string& what, const VSphereSoap::Error& error);
 }

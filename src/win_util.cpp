@@ -90,6 +90,11 @@ std::string Win::errorText(DWORD code)
     return narrow(message) + " (" + number + ")";
 }
 
+Disk::Error Win::failed(const std::string& what, DWORD code)
+{
+    return Disk::Error(Disk::ErrorCode::IoError, what + ": " + errorText(code), code);
+}
+
 std::vector<std::string> Win::commandLineArguments()
 {
     std::vector<std::string> arguments;

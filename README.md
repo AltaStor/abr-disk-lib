@@ -17,8 +17,7 @@ It is the bottom layer of `abr-vhdx-tool`, `abr-vmdk-tool` and other utils.
 | VMware VMDK, no VDDK | `Soap::DiskReader`, `Soap::DiskWriter` | `soap_disk.h` | | a VM's disk on an ESXi host or a vCenter, over the vSphere SOAP API and HTTPS (vsphere-soap-lib) | Linux; Windows on request |
 | NBD export, read only | `Nbd::DiskReader` | `nbd_disk.h` | a Unix socket and an export name, such as a Proxmox VE backup export | an NBD URI (`nbd://host/export`) | Linux |
 
-Every class is default constructed and then `open()`ed; a failure is reported
-on `std::cerr` behind `Error: ` and `open()` returns false. `openFileReader`,
+Every class is default constructed and then `open()`ed. `openFileReader`,
 `openFileWriter`, `Vhdx::openReader`, `Vhdx::openWriter` and
 `Vddk::Session::openReader`/`openWriter` are the same classes behind a
 `std::unique_ptr` to the interface, for a caller that only wants the interface.
@@ -27,14 +26,55 @@ on `std::cerr` behind `Error: ` and `open()` returns false. `openFileReader`,
 #include "vhdx_disk.h"
 
 Vhdx::DiskReader disk;
-if (!disk.open(R"(\\hv01\vms\web\web.vhdx)", /* changeId */ {}, {"CORP\\backup", password})) {
-    return 1;
+if (Disk::Error error = disk.open(R"(\\hv01\vms\web\web.vhdx)", /* changeId */ {}, {"CORP\\backup", password});
+    !error.ok()) {
+    log(error.message());
+    return error.code();
 }
 
 std::vector<ByteRange> ranges;
-disk.dataRanges(ranges);              // the whole disk, or what changed since changeId
-disk.read(ranges[0].offset, 4096, buffer);
+Disk::Error error = disk.dataRanges(ranges);              // the whole disk, or what changed since changeId
+if (error.ok()) {
+    error = disk.read(ranges[0].offset, 4096, buffer);
+}
 ```
+
+### Errors and messages
+
+Every call that can fail returns a `Disk::Error` ([disk_error.h](inc/disk_error.h)), which the compiler does not let a
+caller drop unseen: a code to branch on, a one-line message, sometimes a hint on what the user can do, and the number
+the system gave. The library never writes to the terminal.
+
+What it has to say while a call succeeds, such as the transport a VMDK is read over or a snapshot it could not remove,
+goes to the function given to `Disk::setMessageSink()`, and nowhere without one. vsphere-soap-lib has a log of its own,
+which a program sets up itself or sends the same way with `Soap::forwardLibraryLog()`.
+
+### Stopping
+
+`setStopToken()` takes a `std::stop_token`, best before `open()`. Once it is stopped, every call fails with
+`ErrorCode::Cancelled`, and a wait for a vSphere or an NBD server, for the creation of a fixed VHDX or for a rate limit
+ends within half a second or so. Some calls cannot be interrupted, and a stop takes effect after them: one read or write
+of a file or a device, attaching a VHDX, and everything the VDDK does, its connect included.
+
+The destructor of a writer that did not finish cleans up: a new VMDK or VHDX is deleted again. Over SOAP that takes one
+or two seconds after a stop. After a connection that broke it takes about a minute, in which ESXi keeps the disk open.
+
+A disk that was being overwritten stays as it is after a stop, in part old and in part new, and has to be written again
+before it is used. Over SOAP its data file even ends where the upload did. ESXi keeps that file open for about a minute
+too, so a restore that is started again at once waits in `finish()` until the change tracking of the disk can be reset.
+
+### Empty ranges
+
+`IDiskWriter::writeZeros()` makes a range read as zeros in the cheapest way the target has:
+
+| Target | What it does |
+|---|---|
+| file | nothing past its end, and a hole inside it where the file system has them |
+| device on Linux | the device's own way to zero or unmap a range, or zeros where it has none |
+| device on Windows | writes zeros |
+| VHD, VHDX | nothing in the part of a disk it created that was not written yet; zeros elsewhere |
+| VMDK, VDDK | the same, when `Vddk::DiskWriter::open()` was told that the disk is blank; zeros elsewhere |
+| VMDK, SOAP | nothing for a new disk; zeros for one that is overwritten, since that is sent whole |
 
 A Hyper-V disk is reached through the Windows virtual disk service — opened,
 attached, and read as the disk device it surfaces as — so it needs Windows and
@@ -53,7 +93,7 @@ to a VM or placed at a datastore path. [soap_disk.h](inc/soap_disk.h) has the de
 `QueryChangedDiskAreas` over vsphere-soap-lib with the session's own host, credentials, VM and snapshot. That takes
 a build with the SOAP backend too, and a remote disk: a local VMDK has no incrementals.
 
-Both VMware readers tell with `changeIdRefused()`, after a failed `open()` or `dataRanges()`, that vSphere cannot say
+Both VMware readers fail with `ErrorCode::ChangeIdRefused`, from `open()` or `dataRanges()`, when vSphere cannot say
 what changed since the change id. Another try does not help then, and a full backup does.
 
 `Nbd::` reads an NBD export through libnbd, over one connection. An incremental reads the blocks of a QEMU dirty
@@ -97,7 +137,7 @@ cmake --preset windows-cross && cmake --build --preset windows-cross
 | `ABR_DISK_WITH_VDDK` | `AUTO`, `ON`, `OFF` | `AUTO` | The VMware backend. `AUTO` is on when `VDDK_DIR` has the headers, for a Linux or a Windows target. |
 | `VDDK_DIR` | a path | empty | An extracted VDDK, or the developer kit or source tree of [LibreVDDK](https://github.com/AltaStor/librevddk). Only `include/vixDiskLib.h` is needed to build: the library is bound at run time. Both headers lay the structures out for Windows themselves. |
 | `ABR_DISK_WITH_SOAP` | `AUTO`, `ON`, `OFF` | `AUTO` | The VMware backend without the VDDK. `AUTO` is on for a non-Windows target when the `vsphere-soap-lib` submodule is there; on Windows it has to be asked for. Boost and pugixml are found installed or fetched by that library. |
-| `VSPHERE_SOAP_LIB_DIR` | a path | `vsphere-soap-lib/` | Another checkout of vsphere-soap-lib. |
+| `VSPHERE_SOAP_LIB_DIR` | a path | `vsphere-soap-lib/` | Another checkout of vsphere-soap-lib, see [below](#one-vsphere-soap-lib). |
 | `ABR_DISK_WITH_NBD` | `AUTO`, `ON`, `OFF` | `AUTO` | The NBD backend. `AUTO` is on for a Linux target when pkg-config finds libnbd 1.18 or later (`libnbd-dev` on Debian and Ubuntu). `ON` without it, or for another target, is an error. |
 | `ABR_DISK_BUILD_TESTS` | `ON`, `OFF` | `ON` standalone, `OFF` in a tool | The self-test. |
 
@@ -142,10 +182,27 @@ add_subdirectory(/path/to/abr-disk-lib abr_disk_lib_build)
 target_link_libraries(my-program PRIVATE abr-disk-lib)
 ```
 
+### One vsphere-soap-lib
+
+A program that uses vsphere-soap-lib itself builds this library against its own checkout, with `VSPHERE_SOAP_LIB_DIR`,
+so that there is one copy in the program. Two rules keep the versions together:
+
+- A product names only commits that are on `main` of vsphere-soap-lib, and never one of a branch.
+- Its checkout contains the commit that the submodule here names. It may be newer. The configure step warns when it
+  does not.
+
+### HTTPS servers
+
+A backend that talks to a server over HTTPS, such as the image transfers of an oVirt-compatible API, uses the client
+of vsphere-soap-lib: `VSphereSoap::Vim::HttpsRestClient` of the target `VSphereSoap::vsphere-soap-https`. It is linked
+already on Linux and on Windows, pins certificates and takes a stop token. libcurl is not a dependency of this library
+and does not become one.
+
 ## Layout
 
 ```
 inc/  disk_device.h      IDiskReader / IDiskWriter, the file classes, Disk::
+      disk_error.h       Disk::Error and the message sink
       vhdx_disk.h        Vhdx:: -- Hyper-V
       vddk_disk.h        Vddk:: -- VMware through the VDDK
       soap_disk.h        Soap:: -- VMware through the SOAP API
@@ -153,7 +210,7 @@ inc/  disk_device.h      IDiskReader / IDiskWriter, the file classes, Disk::
       win_util.h         Win:: helpers (Windows only)
       win_disk.h         Win::RawDisk, raw disk and volume access (Windows only)
 src/  file_disk.cpp           the exported file classes
-      file_disk_posix.cpp     ... over a stream, and the Linux sector size query
+      file_disk_posix.cpp     ... over a descriptor, and the Linux sector size query
       file_disk_windows.cpp   ... over a handle, files and devices
       win_util.cpp, win_disk.cpp
       vhdx_disk.cpp, virtdisk_api.{h,cpp}        virtdisk.dll, bound at run time
@@ -166,6 +223,7 @@ src/  file_disk.cpp           the exported file classes
       disk_detail.h           what the exported classes share
 vsphere-soap-lib/             the SOAP backend's library (submodule)
 cmake/select-target.cmake     ABR_DISK_TARGET -> a toolchain
+      check-soap-version.cmake  whether another vsphere-soap-lib is recent enough
       mingw-w64-x86_64.cmake  the cross toolchain
 test/selftest.cpp
      nbd_read.cpp, nbd-selftest.sh   the NBD backend against qemu-storage-daemon
@@ -178,10 +236,13 @@ test/selftest.cpp
   Incrementals of a vCenter VM's disk at a snapshot, with the changed areas
   from the vSphere API and the data read through VDDK 9.1 and through a VDDK 8
   library, which read the same areas.
+- **vSphere 8, over SOAP and LibreVDDK:** new and overwritten disks with empty ranges, read back at a snapshot; stops
+  while a disk is opened, read, uploaded, overwritten and finished; an upload whose connection broke; an overwrite
+  started again right after a stopped one.
 - **NBD, Linux:** the self-test against `qemu-storage-daemon` from QEMU 10.0 with libnbd 1.22: full reads, a dirty
-  bitmap, a missing bitmap, an NBD URI, the rate limit and the discard.
-- **Windows, cross:** everything compiles and links, including
-  `abr-vhdx-tool.exe`.
+  bitmap, a missing bitmap, an NBD URI, the rate limit, the discard, and a stop while the server is slow or silent.
+- **Windows, cross:** everything compiles and links, including `abr-vhdx-tool.exe`. On a Hyper-V host the self-test
+  passes, a VHDX is created with empty ranges and read back, and a stop ends the creation of a fixed disk.
 - **Windows, native (MSVC):** not built yet.
 
 ## Authors and license

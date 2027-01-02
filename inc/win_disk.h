@@ -45,7 +45,7 @@ namespace Win
 
         // Takes over a handle openDevice returned, and reads the device's size
         // and sector sizes.
-        bool adopt(Handle handle, const std::string& path, bool writable);
+        Disk::Error adopt(Handle handle, const std::string& path, bool writable);
 
         const DiskGeometry& geometry() const { return m_geometry; }
 
@@ -60,19 +60,18 @@ namespace Win
         // giveBack puts a disk back online when it is closed, for a disk that is
         // meant to be used afterwards. Only a disk that was online to begin with
         // is put back.
-        bool claim(bool giveBack);
+        Disk::Error claim(bool giveBack);
 
-        bool read(uint64_t offset, uint32_t length, void* pBuf);
-        bool write(uint64_t offset, uint32_t length, const void* pBuf);
-        bool flush();
+        Disk::Error read(uint64_t offset, uint32_t length, void* pBuf);
+        Disk::Error write(uint64_t offset, uint32_t length, const void* pBuf);
+        Disk::Error flush();
 
-        // Undoes what claim() did and closes the device. Returns false when the
-        // disk could not be put back online.
-        bool close();
+        // Undoes what claim() did and closes the device. Fails when the disk could not be put back online.
+        Disk::Error close();
 
     private:
-        bool checkAlignment(const char* op, uint64_t offset, uint32_t length) const;
-        bool reserve(uint32_t length);
+        Disk::Error checkAlignment(const char* op, uint64_t offset, uint32_t length) const;
+        Disk::Error reserve(uint32_t length);
 
         Handle m_handle;
         std::string m_path;

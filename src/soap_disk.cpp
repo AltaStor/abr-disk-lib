@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <iostream>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -34,13 +33,16 @@ namespace {
 
 constexpr uint32_t kSectorSize = 512;
 
-bool failed(const std::string& what, const VSphereSoap::Error& error)
+using Disk::ErrorCode;
+using Soap::Detail::failed;
+
+// A mistake in what the caller gave, found before anything is asked of a server.
+Disk::Error invalid(std::string message)
 {
-    std::cerr << "Error: " << what << ": " << error.message() << "\n";
-    return false;
+    return Disk::Error(ErrorCode::InvalidArgument, std::move(message));
 }
 
-VSphereSoap::ConnectParams toLibrary(const Soap::ConnectParams& params)
+VSphereSoap::ConnectParams toLibrary(const Soap::ConnectParams& params, const std::stop_token& stop)
 {
     VSphereSoap::ConnectParams out;
     out.host = params.host;
@@ -52,6 +54,7 @@ VSphereSoap::ConnectParams toLibrary(const Soap::ConnectParams& params)
     out.cbtSnapshotName = params.identity;
     out.snapshotMoref = params.snapshot;
     out.quiesce = params.quiesce;
+    out.stopToken = stop;
     return out;
 }
 
@@ -85,30 +88,36 @@ std::optional<DatastorePath> parseDatastorePath(const std::string& path)
     return parsed;
 }
 
-bool checkConnection(const Soap::ConnectParams& params)
+Disk::Error checkConnection(const Soap::ConnectParams& params)
 {
-    if (params.host.empty() || params.user.empty()) {
-        std::cerr << "Error: a SOAP disk needs a host and a user\n";
-        return false;
-    }
-    return true;
+    return params.host.empty() || params.user.empty() ? invalid("a SOAP disk needs a host and a user") : Disk::Error();
 }
 
 } // namespace
 
-// The library's own messages go to std::cerr like everything else here, but never as "Error: ": the line this
-// backend writes when an operation fails is the one a tool reports.
-void Soap::Detail::routeLibraryLog()
+Disk::Error Soap::Detail::failed(const std::string& what, const VSphereSoap::Error& error)
 {
-    static std::once_flag once;
-    std::call_once(once, [] {
-        using VSphereSoap::Log::Level;
-        VSphereSoap::Log::setSink([](Level level, std::string_view channel, std::string_view message) {
-            static std::mutex mutex; // the library logs from its upload threads too
-            const std::lock_guard lock(mutex);
-            std::cerr << (level >= Level::Warn ? "Warning: [" : "Note: [") << channel << "] "
-                      << message << "\n";
-        });
+    ErrorCode code = ErrorCode::IoError;
+    switch (error.code()) {
+        case VSphereSoap::ErrorCode::InvalidFormat:   code = ErrorCode::InvalidFormat; break;
+        case VSphereSoap::ErrorCode::InvalidArgument: code = ErrorCode::InvalidArgument; break;
+        case VSphereSoap::ErrorCode::NotImplemented:  code = ErrorCode::NotSupported; break;
+        case VSphereSoap::ErrorCode::Cancelled:       code = ErrorCode::Cancelled; break;
+        case VSphereSoap::ErrorCode::ChangeIdRefused: code = ErrorCode::ChangeIdRefused; break;
+        default: break;
+    }
+    const std::string message = what + ": " + error.message();
+    return error.errnoValue() ? Disk::Error(code, message, static_cast<uint64_t>(*error.errnoValue()))
+                              : Disk::Error(code, message);
+}
+
+void Soap::forwardLibraryLog()
+{
+    using VSphereSoap::Log::Level;
+    VSphereSoap::Log::setSink([](Level level, std::string_view channel, std::string_view message) {
+        std::string line = "[";
+        line.append(channel).append("] ").append(message);
+        level >= Level::Warn ? ::Disk::Detail::warn(line) : ::Disk::Detail::info(line);
     });
 }
 
@@ -126,16 +135,19 @@ public:
 
     const DiskGeometry& geometry() const { return m_geometry; }
 
-    bool dataRanges(std::vector<ByteRange>& ranges)
+    // The disk was opened with the token.
+    void setStopToken(const std::stop_token&) {}
+
+    Disk::Error dataRanges(std::vector<ByteRange>& ranges)
     {
         ranges.clear();
         for (const auto& extent : m_disk->dataExtents()) {
             ranges.push_back(ByteRange{extent.offset, extent.length});
         }
-        return true;
+        return {};
     }
 
-    bool read(uint64_t offset, uint32_t length, void* pBuf)
+    Disk::Error read(uint64_t offset, uint32_t length, void* pBuf)
     {
         auto* out = static_cast<std::byte*>(pBuf);
         uint32_t done = 0;
@@ -146,12 +158,11 @@ public:
                               result.error());
             }
             if (result.value() == 0) {
-                std::cerr << "Error: read at " << offset + done << " is past the end of the disk\n";
-                return false;
+                return invalid("read at " + std::to_string(offset + done) + " is past the end of the disk");
             }
             done += static_cast<uint32_t>(result.value());
         }
-        return true;
+        return {};
     }
 
     const std::string& nextChangeId() const { return m_disk->changeId(); }
@@ -164,44 +175,40 @@ private:
 Soap::DiskReader::DiskReader() = default;
 Soap::DiskReader::~DiskReader() = default;
 
-bool Soap::DiskReader::open(const ConnectParams& params, const std::string& diskPath, const std::string& changeId)
+Disk::Error Soap::DiskReader::open(const ConnectParams& params, const std::string& diskPath,
+                                   const std::string& changeId)
 {
     m_impl.reset();
-    m_changeIdRefused = false;
-    if (!checkConnection(params)) {
-        return false;
+    if (Disk::Error error = checkConnection(params); !error.ok()) {
+        return error;
     }
     if (params.vm.empty()) {
-        std::cerr << "Error: reading a disk over SOAP needs its VM\n";
-        return false;
+        return invalid("reading a disk over SOAP needs its VM");
     }
     const auto path = parseDatastorePath(diskPath);
     if (!path) {
-        std::cerr << "Error: '" << diskPath << "' is not a \"[datastore] dir/name.vmdk\" path\n";
-        return false;
+        return invalid("'" + diskPath + "' is not a \"[datastore] dir/name.vmdk\" path");
     }
-    Soap::Detail::routeLibraryLog();
+    if (m_stop.stop_requested()) {
+        return Disk::Detail::cancelled();
+    }
 
-    VSphereSoap::ConnectParams library = toLibrary(params);
+    VSphereSoap::ConnectParams library = toLibrary(params, m_stop);
     library.cbtChangeId = changeId;
     auto disk = VSphereSoap::VmwareSoapDisk::open(library, VSphereSoap::VmLocator::byMoref(vmMoref(params.vm)),
                                                   VSphereSoap::DiskSelector::byDatastorePath(path->relative));
     if (!disk) {
-        m_changeIdRefused = disk.error().code() == VSphereSoap::ErrorCode::ChangeIdRefused;
         return failed("failed to open '" + diskPath + "' over SOAP", disk.error());
     }
     if (!disk.value()->cbtActive() && !disk.value()->cbtUnavailableReason().empty()) {
-        std::cerr << "Warning: no changed block tracking, so the whole disk is read: "
-                  << disk.value()->cbtUnavailableReason() << "\n";
+        Disk::Detail::warn("no changed block tracking, so the whole disk is read: "
+                           + disk.value()->cbtUnavailableReason());
     }
     m_impl = std::make_unique<Impl>(std::move(disk).value());
-    return true;
+    return {};
 }
 
 ABR_DISK_FORWARD_READER(Soap::DiskReader)
-
-// The changes are asked for by the open, so there is no disk left to answer when they are refused.
-bool Soap::DiskReader::changeIdRefused() const { return m_changeIdRefused; }
 
 const std::string& Soap::DiskReader::nextChangeId() const
 {
@@ -211,33 +218,38 @@ const std::string& Soap::DiskReader::nextChangeId() const
 
 // --- Writing --------------------------------------------------------------------------------------------------------
 
-class Soap::Detail::WriterImpl
+class Soap::Detail::WriterImpl : public IDiskWriter
 {
 public:
-    virtual ~WriterImpl() = default;
-
     virtual bool creates() const = 0;
-    virtual const DiskGeometry& geometry() const = 0;
-    virtual bool setImageSize(uint64_t byteSize) = 0;
-    virtual bool write(uint64_t offset, uint32_t length, const void* pBuf) = 0;
-    virtual bool finish() = 0;
+
+    // The upload itself was opened with the token; this is for what goes on around it.
+    void setStopToken(std::stop_token token) override { m_stop = std::move(token); }
 
 protected:
     // Writes have to ascend for both uploads; caught here with a message that says so.
-    bool checkAscending(uint64_t offset)
+    Disk::Error checkAscending(uint64_t offset) const
     {
         if (offset < m_written) {
-            std::cerr << "Error: a SOAP restore writes front to back, but a write at " << offset
-                      << " comes after one that ended at " << m_written << "\n";
-            return false;
+            return invalid("a SOAP restore writes front to back, but a write at " + std::to_string(offset)
+                           + " comes after one that ended at " + std::to_string(m_written));
         }
-        return true;
+        return {};
     }
 
-    uint64_t m_written = 0;
+    std::stop_token m_stop;
+    uint64_t m_written = 0; // nothing before it is written any more
 };
 
 namespace {
+
+// The connection for what is left to do once all the data is on the disk. A stop does not reach it: half of a change
+// tracking reset leaves the tracking off, and half of an attach leaves a whole disk in a temporary VM.
+VSphereSoap::ConnectParams uninterrupted(VSphereSoap::ConnectParams params)
+{
+    params.stopToken = {};
+    return params;
+}
 
 // An existing disk of a powered-off VM, its flat file replaced by one PUT.
 class OverwriteWriter final : public Soap::Detail::WriterImpl
@@ -246,7 +258,7 @@ public:
     OverwriteWriter(VSphereSoap::ConnectParams params, std::string vm, std::string diskPath,
                     VSphereSoap::VSphereFolderPutPrepResult prepared,
                     std::unique_ptr<VSphereSoap::VSphereFolderPutBackend> backend)
-        : m_params(std::move(params)), m_vm(std::move(vm)), m_diskPath(std::move(diskPath)),
+        : m_params(uninterrupted(std::move(params))), m_vm(std::move(vm)), m_diskPath(std::move(diskPath)),
           m_prepared(std::move(prepared)), m_backend(std::move(backend))
     {
         m_geometry.sectorSize = kSectorSize;
@@ -257,38 +269,43 @@ public:
     ~OverwriteWriter() override
     {
         if (!m_finished) {
-            std::cerr << "Warning: '" << m_diskPath
-                      << "' was only partly overwritten; restore it again before using it\n";
+            Disk::Detail::warn("'" + m_diskPath + "' was only partly overwritten; restore it again before using it");
         }
     }
 
     bool creates() const override { return false; }
     const DiskGeometry& geometry() const override { return m_geometry; }
 
-    bool setImageSize(uint64_t byteSize) override
+    Disk::Error setImageSize(uint64_t byteSize) override
     {
         if (byteSize != m_backend->virtualSize()) {
-            std::cerr << "Error: the backup holds " << byteSize << " bytes but '" << m_diskPath << "' has "
-                      << m_backend->virtualSize() << "\n";
-            return false;
+            return invalid("the backup holds " + std::to_string(byteSize) + " bytes but '" + m_diskPath + "' has "
+                           + std::to_string(m_backend->virtualSize()));
         }
-        return true;
+        return {};
     }
 
-    bool write(uint64_t offset, uint32_t length, const void* pBuf) override
+    Disk::Error write(uint64_t offset, uint32_t length, const void* pBuf) override
     {
-        if (!checkAscending(offset)) {
-            return false;
+        if (Disk::Error error = checkAscending(offset); !error.ok()) {
+            return error;
         }
         auto written = m_backend->writeAt(offset, std::span(static_cast<const std::byte*>(pBuf), length));
         if (!written) {
             return failed("failed to write at " + std::to_string(offset) + " of '" + m_diskPath + "'", written.error());
         }
         m_written = offset + length;
-        return true;
+        return {};
     }
 
-    bool finish() override
+    // The file is sent whole, zeros included. They are sent now rather than ahead of the next write,
+    // so that the upload does not sit idle through a long empty range.
+    Disk::Error writeZeros(uint64_t offset, uint64_t length) override
+    {
+        return Disk::Detail::writeZeroBuffers(*this, offset, length, m_stop);
+    }
+
+    Disk::Error finish() override
     {
         if (VSphereSoap::Error flushed = m_backend->flush(); !flushed.ok()) {
             return failed("failed to finish overwriting '" + m_diskPath + "'", flushed);
@@ -304,7 +321,7 @@ public:
                           "take an incremental of it before a full backup",
                           reset);
         }
-        return true;
+        return {};
     }
 
 private:
@@ -330,7 +347,7 @@ public:
     ImportWriter(VSphereSoap::ConnectParams params, Destination destination, uint64_t sizeBytes,
                  std::unique_ptr<VSphereSoap::VSphereImportSession> session,
                  std::unique_ptr<VSphereSoap::VSphereDatastoreBackend> backend)
-        : m_params(std::move(params)), m_destination(std::move(destination)), m_sizeBytes(sizeBytes),
+        : m_params(uninterrupted(std::move(params))), m_destination(std::move(destination)), m_sizeBytes(sizeBytes),
           m_session(std::move(session)), m_backend(std::move(backend))
     {
         m_session->startKeepAlive([this] { return m_percent.load(); });
@@ -342,8 +359,8 @@ public:
         if (!m_completed) {
             m_backend.reset(); // aborts the upload
             if (VSphereSoap::Error removed = m_session->destroyPlaceholderVm(); !removed.ok()) {
-                std::cerr << "Warning: the temporary VM " << m_session->vmId()
-                          << " of a failed restore could not be removed: " << removed.message() << "\n";
+                Disk::Detail::warn("the temporary VM " + m_session->vmId()
+                                   + " of a failed restore could not be removed: " + removed.message());
             }
         }
     }
@@ -352,44 +369,66 @@ public:
 
     const DiskGeometry& geometry() const override { return Disk::Detail::noGeometry(); }
 
-    bool setImageSize(uint64_t byteSize) override
+    Disk::Error setImageSize(uint64_t byteSize) override
     {
         if (byteSize > m_backend->virtualSize()) {
-            std::cerr << "Error: the backup holds " << byteSize << " bytes, more than the " << m_backend->virtualSize()
-                      << " the new disk was created with\n";
-            return false;
+            return invalid("the backup holds " + std::to_string(byteSize) + " bytes, more than the "
+                           + std::to_string(m_backend->virtualSize()) + " the new disk was created with");
         }
-        return true;
+        return {};
     }
 
-    bool write(uint64_t offset, uint32_t length, const void* pBuf) override
+    Disk::Error write(uint64_t offset, uint32_t length, const void* pBuf) override
     {
-        if (!checkAscending(offset)) {
-            return false;
+        if (Disk::Error error = checkAscending(offset); !error.ok()) {
+            return error;
         }
         // The upload skips whole grains only, so a jump that starts or ends inside one has the rest of that grain
         // written as zeros.
         const uint64_t grain = m_grainBytes;
         if (offset > m_written) {
-            if (m_written % grain != 0 && !writeZeros(m_written, std::min(offset, (m_written / grain + 1) * grain))) {
-                return false;
+            if (m_written % grain != 0) {
+                if (Disk::Error error = sendZeros(m_written, std::min(offset, (m_written / grain + 1) * grain));
+                    !error.ok()) {
+                    return error;
+                }
             }
             const uint64_t grainStart = offset / grain * grain;
-            if (offset % grain != 0 && !writeZeros(std::max(grainStart, m_written), offset)) {
-                return false;
+            if (offset % grain != 0) {
+                if (Disk::Error error = sendZeros(std::max(grainStart, m_written), offset); !error.ok()) {
+                    return error;
+                }
             }
         }
-        if (!send(offset, std::span(static_cast<const std::byte*>(pBuf), length))) {
-            return false;
+        if (Disk::Error error = send(offset, std::span(static_cast<const std::byte*>(pBuf), length)); !error.ok()) {
+            return error;
         }
-        m_percent = static_cast<int>(std::min<uint64_t>(99, m_written * 100 / std::max<uint64_t>(1, m_sizeBytes)));
-        if (VSphereSoap::Error alive = m_backend->keepAliveIfIdle(m_written); !alive.ok()) {
-            return failed("failed to keep the upload going", alive);
-        }
-        return true;
+        return keepGoing(m_written);
     }
 
-    bool finish() override
+    // The upload leaves out what no write reached. Only the grain that a write ended in is completed, with zeros,
+    // since the upload may not skip part of one.
+    Disk::Error writeZeros(uint64_t offset, uint64_t length) override
+    {
+        if (Disk::Error error = checkAscending(offset); !error.ok()) {
+            return error;
+        }
+        const uint64_t end = std::min(offset + length, m_backend->virtualSize());
+        if (m_written % m_grainBytes != 0) {
+            const uint64_t grainEnd = (m_written / m_grainBytes + 1) * m_grainBytes;
+            if (end < grainEnd) {
+                return {}; // the next write or the end completes it
+            }
+            if (Disk::Error error = sendZeros(m_written, grainEnd); !error.ok()) {
+                return error;
+            }
+        }
+        // Whole grains only, since the one that the range ends in may still be written to.
+        m_written = std::max(m_written, end / m_grainBytes * m_grainBytes);
+        return keepGoing(m_written);
+    }
+
+    Disk::Error finish() override
     {
         if (VSphereSoap::Error flushed = m_backend->flush(); !flushed.ok()) {
             return failed("failed to finish uploading the new disk", flushed);
@@ -406,7 +445,7 @@ public:
             if (!released) {
                 return failed("the disk was uploaded, but placing it at '" + target + "' failed", released.error());
             }
-            return true;
+            return {};
         }
 
         VSphereSoap::VSphereAttachSpec spec;
@@ -428,25 +467,36 @@ public:
             return failed("the disk was uploaded, but attaching it to " + m_destination.vm + " failed",
                           attached.error());
         }
-        std::cerr << "Note: the new disk is " << attached.value().datastorePath << "\n";
-        return true;
+        Disk::Detail::info("The new disk is " + attached.value().datastorePath);
+        return {};
     }
 
 private:
-    bool send(uint64_t offset, std::span<const std::byte> data)
+    // Tells vSphere how far the disk is, and sends something when nothing was sent for a while: ESXi drops an idle
+    // upload. Nothing before `done` is written any more.
+    Disk::Error keepGoing(uint64_t done)
+    {
+        m_percent = static_cast<int>(std::min<uint64_t>(99, done * 100 / std::max<uint64_t>(1, m_sizeBytes)));
+        if (VSphereSoap::Error alive = m_backend->keepAliveIfIdle(done); !alive.ok()) {
+            return failed("failed to keep the upload going", alive);
+        }
+        return {};
+    }
+
+    Disk::Error send(uint64_t offset, std::span<const std::byte> data)
     {
         auto written = m_backend->writeAt(offset, data);
         if (!written) {
             return failed("failed to upload at " + std::to_string(offset), written.error());
         }
         m_written = offset + data.size();
-        return true;
+        return {};
     }
 
-    bool writeZeros(uint64_t from, uint64_t to)
+    Disk::Error sendZeros(uint64_t from, uint64_t to)
     {
         if (to <= from) {
-            return true;
+            return {};
         }
         m_zeros.assign(to - from, std::byte{0});
         return send(from, m_zeros);
@@ -470,23 +520,21 @@ struct VmFiles {
     std::string dir; // the VM's folder on that datastore
 };
 
-std::optional<VmFiles> describeVm(const VSphereSoap::ConnectParams& params, const std::string& vm)
+Disk::Error describeVm(const VSphereSoap::ConnectParams& params, const std::string& vm, VmFiles& files)
 {
     VSphereSoap::Vim::HttpTransportAdapter transport(params.host, params.port, params.verifyTlsCertificate,
                                                      params.pinnedThumbprint);
     VSphereSoap::Vim::SoapClient soap(transport, params.host);
+    soap.setStopToken(params.stopToken);
     auto session = VSphereSoap::Vim::VimSession::open(soap, params.username, params.password);
     if (!session) {
-        failed("failed to log in to " + params.host, session.error());
-        return std::nullopt;
+        return failed("failed to log in to " + params.host, session.error());
     }
     VSphereSoap::Vim::VimInventory inventory(*session.value());
     auto info = inventory.describeVm(VSphereSoap::Vim::MoRef{"VirtualMachine", vm});
     if (!info) {
-        failed("failed to look up VM " + vm, info.error());
-        return std::nullopt;
+        return failed("failed to look up VM " + vm, info.error());
     }
-    VmFiles files;
     for (const auto& disk : info.value().disks) {
         files.disks.push_back(disk.rawFileName);
     }
@@ -495,13 +543,13 @@ std::optional<VmFiles> describeVm(const VSphereSoap::ConnectParams& params, cons
         const auto slash = parsed->relative.find_last_of('/');
         files.dir = slash == std::string::npos ? std::string() : parsed->relative.substr(0, slash);
     }
-    return files;
+    return {};
 }
 
 // A new disk is moved to its final path only after the whole upload, and a taken path fails it there, so the path
 // is checked before anything is sent.
-bool destinationFree(const VSphereSoap::ConnectParams& params, const std::string& datastore, const std::string& dir,
-                     std::string name)
+Disk::Error destinationFree(const VSphereSoap::ConnectParams& params, const std::string& datastore,
+                            const std::string& dir, std::string name)
 {
     if (!name.ends_with(".vmdk")) {
         name += ".vmdk";
@@ -512,20 +560,18 @@ bool destinationFree(const VSphereSoap::ConnectParams& params, const std::string
         return failed("cannot check whether '" + target + "' exists", exists.error());
     }
     if (exists.value()) {
-        std::cerr << "Error: '" << target << "' already exists; restore to another name\n";
-        return false;
+        return invalid("'" + target + "' already exists; restore to another name");
     }
-    return true;
+    return {};
 }
 
-std::unique_ptr<Soap::Detail::WriterImpl> openOverwrite(const VSphereSoap::ConnectParams& params, const std::string& vm,
-                                                      const std::string& diskPath, const DatastorePath& path)
+Disk::Error openOverwrite(const VSphereSoap::ConnectParams& params, const std::string& vm, const std::string& diskPath,
+                          const DatastorePath& path, std::unique_ptr<Soap::Detail::WriterImpl>& writer)
 {
     auto prepared = VSphereSoap::prepareFolderPutOverwrite(params, VSphereSoap::VmLocator::byMoref(vm),
                                                            VSphereSoap::DiskSelector::byDatastorePath(path.relative));
     if (!prepared) {
-        failed("cannot overwrite '" + diskPath + "'", prepared.error());
-        return nullptr;
+        return failed("cannot overwrite '" + diskPath + "'", prepared.error());
     }
     VSphereSoap::VSphereFolderPutBackendParams backendParams;
     backendParams.putUrl = prepared.value().flatPutUrl;
@@ -533,19 +579,19 @@ std::unique_ptr<Soap::Detail::WriterImpl> openOverwrite(const VSphereSoap::Conne
     backendParams.pinnedThumbprint = params.pinnedThumbprint;
     backendParams.sessionCookie = prepared.value().sessionCookie;
     backendParams.virtualSizeBytes = prepared.value().virtualSizeBytes;
+    backendParams.stopToken = params.stopToken;
     auto backend = VSphereSoap::VSphereFolderPutBackend::open(backendParams);
     if (!backend) {
-        failed("cannot start overwriting '" + diskPath + "'", backend.error());
-        return nullptr;
+        return failed("cannot start overwriting '" + diskPath + "'", backend.error());
     }
-    return std::make_unique<OverwriteWriter>(params, vm, diskPath, std::move(prepared).value(),
-                                             std::move(backend).value());
+    writer = std::make_unique<OverwriteWriter>(params, vm, diskPath, std::move(prepared).value(),
+                                               std::move(backend).value());
+    return {};
 }
 
-std::unique_ptr<Soap::Detail::WriterImpl> openImport(const Soap::ConnectParams& soapParams,
-                                                   const VSphereSoap::ConnectParams& params,
-                                                   ImportWriter::Destination destination, const std::string& datastore,
-                                                   uint64_t sizeBytes)
+Disk::Error openImport(const Soap::ConnectParams& soapParams, const VSphereSoap::ConnectParams& params,
+                       ImportWriter::Destination destination, const std::string& datastore, uint64_t sizeBytes,
+                       std::unique_ptr<Soap::Detail::WriterImpl>& writer)
 {
     VSphereSoap::VSpherePlacementSpec placementSpec;
     placementSpec.datastoreName = datastore;
@@ -553,14 +599,14 @@ std::unique_ptr<Soap::Detail::WriterImpl> openImport(const Soap::ConnectParams& 
     placementSpec.resourcePoolName = soapParams.resourcePool;
     auto placement = VSphereSoap::resolvePlacement(params, placementSpec);
     if (!placement) {
-        failed("cannot place the temporary VM for the new disk on datastore '" + datastore + "'", placement.error());
-        return nullptr;
+        return failed("cannot place the temporary VM for the new disk on datastore '" + datastore + "'",
+                      placement.error());
     }
 
     const uint64_t capacity = VSphereSoap::roundUpToGrain(sizeBytes);
     if (capacity != sizeBytes) {
-        std::cerr << "Warning: the new disk is " << capacity << " bytes, the backup's " << sizeBytes
-                  << " rounded up to whole 64 KiB grains\n";
+        Disk::Detail::warn("the new disk is " + std::to_string(capacity) + " bytes, the backup's "
+                           + std::to_string(sizeBytes) + " rounded up to whole 64 KiB grains");
     }
 
     VSphereSoap::VSphereImportVmSpec spec;
@@ -577,8 +623,7 @@ std::unique_ptr<Soap::Detail::WriterImpl> openImport(const Soap::ConnectParams& 
 
     auto session = VSphereSoap::VSphereImportSession::begin(params, spec);
     if (!session) {
-        failed("failed to create the temporary VM for the new disk", session.error());
-        return nullptr;
+        return failed("failed to create the temporary VM for the new disk", session.error());
     }
 
     VSphereSoap::VSphereDatastoreBackendParams backendParams;
@@ -592,17 +637,18 @@ std::unique_ptr<Soap::Detail::WriterImpl> openImport(const Soap::ConnectParams& 
     backendParams.virtualSizeBytes = capacity;
     backendParams.vmdkDescriptor = VSphereSoap::makeStreamOptimizedDescriptor(capacity, "disk.vmdk");
     backendParams.compressGrains = true;
+    backendParams.stopToken = params.stopToken;
     auto backend = VSphereSoap::VSphereDatastoreBackend::open(backendParams);
     if (!backend) {
-        failed("failed to start uploading the new disk", backend.error());
         (void)session.value()->destroyPlaceholderVm();
-        return nullptr;
+        return failed("failed to start uploading the new disk", backend.error());
     }
-    return std::make_unique<ImportWriter>(params, std::move(destination), sizeBytes, std::move(session).value(),
-                                          std::move(backend).value());
+    writer = std::make_unique<ImportWriter>(params, std::move(destination), sizeBytes, std::move(session).value(),
+                                            std::move(backend).value());
+    return {};
 }
 
-bool pathFree(const VSphereSoap::ConnectParams& params, const DatastorePath& path)
+Disk::Error pathFree(const VSphereSoap::ConnectParams& params, const DatastorePath& path)
 {
     const auto slash = path.relative.find_last_of('/');
     if (slash == std::string::npos) {
@@ -616,61 +662,49 @@ bool pathFree(const VSphereSoap::ConnectParams& params, const DatastorePath& pat
 Soap::DiskWriter::DiskWriter() = default;
 Soap::DiskWriter::~DiskWriter() = default;
 
-bool Soap::DiskWriter::open(const ConnectParams& params, const std::string& vmdk, uint64_t sizeBytes)
+Disk::Error Soap::DiskWriter::open(const ConnectParams& params, const std::string& vmdk, uint64_t sizeBytes)
 {
     m_impl.reset();
-    if (!checkConnection(params)) {
-        return false;
+    if (Disk::Error error = checkConnection(params); !error.ok()) {
+        return error;
     }
     const auto path = parseDatastorePath(vmdk);
     if (params.vm.empty() && !path) {
-        std::cerr << "Error: a disk restored without a VM needs a \"[datastore] dir/name.vmdk\" path, not '" << vmdk
-                  << "'\n";
-        return false;
+        return invalid("a disk restored without a VM needs a \"[datastore] dir/name.vmdk\" path, not '" + vmdk + "'");
     }
     if (!path && (vmdk.empty() || vmdk.find('/') != std::string::npos || vmdk.find('[') != std::string::npos)) {
-        std::cerr << "Error: '" << vmdk << "' is neither a file name nor a \"[datastore] dir/name.vmdk\" path\n";
-        return false;
+        return invalid("'" + vmdk + "' is neither a file name nor a \"[datastore] dir/name.vmdk\" path");
     }
-    Soap::Detail::routeLibraryLog();
-
-    const VSphereSoap::ConnectParams library = toLibrary(params);
-
-    if (params.vm.empty()) {
-        if (sizeBytes == 0 || sizeBytes % kSectorSize != 0) {
-            std::cerr << "Error: a new disk needs a size in whole sectors, not " << sizeBytes << " bytes\n";
-            return false;
-        }
-        if (!pathFree(library, *path)) {
-            return false;
-        }
-        m_impl = openImport(params, library, ImportWriter::Destination{{}, {}, path}, path->datastore, sizeBytes);
-        return m_impl != nullptr;
+    if (m_stop.stop_requested()) {
+        return Disk::Detail::cancelled();
     }
 
+    const VSphereSoap::ConnectParams library = toLibrary(params, m_stop);
     const std::string vm = vmMoref(params.vm);
-    const auto files = describeVm(library, vm);
-    if (!files) {
-        return false;
-    }
-    if (path) {
-        const std::string normalized = "[" + path->datastore + "] " + path->relative;
-        if (std::find(files->disks.begin(), files->disks.end(), normalized) != files->disks.end()) {
-            m_impl = openOverwrite(library, vm, vmdk, *path);
-            return m_impl != nullptr;
+    VmFiles files;
+    if (!params.vm.empty()) {
+        if (Disk::Error error = describeVm(library, vm, files); !error.ok()) {
+            return error;
+        }
+        const std::string normalized = path ? "[" + path->datastore + "] " + path->relative : std::string();
+        if (path && std::find(files.disks.begin(), files.disks.end(), normalized) != files.disks.end()) {
+            Disk::Error error = openOverwrite(library, vm, vmdk, *path, m_impl);
+            setStopToken(m_stop);
+            return error;
         }
     }
+
     if (sizeBytes == 0 || sizeBytes % kSectorSize != 0) {
-        std::cerr << "Error: a new disk needs a size in whole sectors, not " << sizeBytes << " bytes\n";
-        return false;
+        return invalid("a new disk needs a size in whole sectors, not " + std::to_string(sizeBytes) + " bytes");
     }
-    if (path ? !pathFree(library, *path) : !destinationFree(library, files->datastore, files->dir, vmdk)) {
-        return false;
+    if (Disk::Error error = path ? pathFree(library, *path) : destinationFree(library, files.datastore, files.dir, vmdk);
+        !error.ok()) {
+        return error;
     }
-    const std::string datastore = path ? path->datastore : files->datastore;
-    m_impl = openImport(params, library, ImportWriter::Destination{vm, path ? std::string() : vmdk, path}, datastore,
-                        sizeBytes);
-    return m_impl != nullptr;
+    Disk::Error error = openImport(params, library, ImportWriter::Destination{vm, path ? std::string() : vmdk, path},
+                                   path ? path->datastore : files.datastore, sizeBytes, m_impl);
+    setStopToken(m_stop);
+    return error;
 }
 
 bool Soap::DiskWriter::creates() const

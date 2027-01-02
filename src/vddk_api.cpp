@@ -6,7 +6,6 @@
 #include "vddk_api.h"
 
 #include <filesystem>
-#include <iostream>
 
 #include "vddk_loader.h"
 
@@ -23,14 +22,14 @@ std::string g_libraryName;
 // destination type comes from the caller, so nothing is being asserted about
 // the signature here beyond what vixDiskLib.h already declares.
 template <typename Fn>
-bool bindEntryPoint(Fn& entryPoint, const char* symbol)
+Disk::Error bindEntryPoint(Fn& entryPoint, const char* symbol)
 {
     entryPoint = reinterpret_cast<Fn>(Vddk::Loader::symbol(symbol));
     if (!entryPoint) {
-        std::cerr << "Error: " << g_libraryName << " does not export '" << symbol << "'\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::NotSupported,
+                           g_libraryName + " does not export '" + std::string(symbol) + "'");
     }
-    return true;
+    return {};
 }
 
 // The bundle's own directory: VixDiskLib_InitEx needs the installation root so it
@@ -58,48 +57,46 @@ void rememberInstallRoot()
 // Binding stops at the first missing symbol: a half-bound Api would leave a
 // null in place of a function and fail as a crash somewhere inside a backup
 // rather than as a diagnosis here.
-bool bindAll()
+Disk::Error bindAll()
 {
-    bool bound = true;
-
-#define VDDK_BIND_ENTRY_POINT(member, symbol) \
-    bound = bound && bindEntryPoint(g_api.member, #symbol);
+#define VDDK_BIND_ENTRY_POINT(member, symbol)                                        \
+    if (Disk::Error error = bindEntryPoint(g_api.member, #symbol); !error.ok()) {    \
+        return error;                                                                \
+    }
 
     VDDK_ENTRY_POINTS(VDDK_BIND_ENTRY_POINT)
 
 #undef VDDK_BIND_ENTRY_POINT
 
-    return bound;
+    return {};
 }
 
 } // namespace
 
-bool Vddk::loadLibrary(const std::string& directory, const std::string& file)
+Disk::Error Vddk::loadLibrary(const std::string& directory, const std::string& file)
 {
     if (g_loaded) {
-        return true;
+        return {};
     }
 
     g_libraryName = file.empty() ? std::string(Loader::libraryName()) : file;
     std::string reason;
     if (!Loader::open(directory, file, reason)) {
-        std::cerr << "Error: failed to load '" << g_libraryName << "'";
-        if (file.empty() && !directory.empty()) {
-            std::cerr << " from '" << directory << "'";
-        }
-        std::cerr << ": " << reason << "\n" << Loader::searchHint();
-        return false;
+        const std::string from = file.empty() && !directory.empty() ? " from '" + directory + "'" : std::string();
+        return Disk::Error(Disk::ErrorCode::NotSupported,
+                           "failed to load '" + g_libraryName + "'" + from + ": " + reason)
+            .withHint(Loader::searchHint());
     }
 
-    if (!bindAll()) {
+    if (Disk::Error error = bindAll(); !error.ok()) {
         Loader::close();
         g_api = Api{};
-        return false;
+        return error;
     }
 
     rememberInstallRoot();
     g_loaded = true;
-    return true;
+    return {};
 }
 
 const std::string& Vddk::installRoot()

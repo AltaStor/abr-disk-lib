@@ -7,6 +7,7 @@
 
 #include <string>
 
+#include "disk_error.h"
 #include "vixDiskLib.h"
 
 namespace Vddk
@@ -14,8 +15,8 @@ namespace Vddk
     //
     // The entry points this library uses, named once each.
     //
-    // Every row below becomes a member of Api, a dlsym lookup, and the message
-    // printed if the symbol turns out to be missing. Keeping the three in one
+    // Every row below becomes a member of Api, a dlsym lookup, and the error
+    // returned if the symbol turns out to be missing. Keeping the three in one
     // list is what stops them drifting apart as the library grows.
     //
 #define VDDK_ENTRY_POINTS(X)                                    \
@@ -64,7 +65,7 @@ namespace Vddk
     //
     // Calling it again once loaded is a no-op, so callers that cannot easily
     // tell whether they are first do not have to.
-    bool loadLibrary(const std::string& directory = {}, const std::string& file = {});
+    Disk::Error loadLibrary(const std::string& directory = {}, const std::string& file = {});
 
     // Root of the installation the library was actually loaded from, for
     // VixDiskLib_InitEx to find the transport plugins under. Empty until

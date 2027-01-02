@@ -63,7 +63,9 @@ namespace Nbd
         DiskReader();
         ~DiskReader() override;
 
-        bool open(const ReaderParams& params);
+        Disk::Error open(const ReaderParams& params);
+
+        void setStopToken(std::stop_token token) override;
 
         // Filled in by open().
         const ExportProperties& properties() const;
@@ -72,14 +74,15 @@ namespace Nbd
         uint64_t discardedBytes() const;
 
         const DiskGeometry& geometry() const override;
-        bool dataRanges(std::vector<ByteRange>& ranges) override;
-        bool read(uint64_t offset, uint32_t length, void* pBuf) override;
+        Disk::Error dataRanges(std::vector<ByteRange>& ranges) override;
+        Disk::Error read(uint64_t offset, uint32_t length, void* pBuf) override;
 
     private:
         class Impl;
+        std::stop_token m_stop;
         std::unique_ptr<Impl> m_impl;
     };
 
-    // The class above, opened; null when the open failed.
-    std::unique_ptr<DiskReader> openReader(const ReaderParams& params);
+    // The class above, opened; null, with the reason in `error`, when the open failed.
+    std::unique_ptr<DiskReader> openReader(const ReaderParams& params, Disk::Error& error);
 }

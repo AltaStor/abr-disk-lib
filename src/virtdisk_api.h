@@ -9,6 +9,8 @@
 
 #include <virtdisk.h>
 
+#include "disk_error.h"
+
 namespace VirtDisk
 {
     // Whether the library can do without an entry point. A required one missing
@@ -20,7 +22,7 @@ namespace VirtDisk
     // The entry points this library uses, named once each.
     //
     // Every row below becomes a member of Api, a GetProcAddress lookup, and the
-    // message printed if the symbol turns out to be missing. Keeping the three
+    // error returned if the symbol turns out to be missing. Keeping the three
     // in one list is what stops them drifting apart as the library grows.
     //
     // QueryChangesVirtualDisk -- resilient change tracking -- arrived with
@@ -57,7 +59,7 @@ namespace VirtDisk
     //
     // Calling it again once loaded is a no-op, so callers that cannot easily
     // tell whether they are first do not have to.
-    bool loadLibrary();
+    Disk::Error loadLibrary();
 
     // The bound entry points. Every member is null until loadLibrary succeeds,
     // and an optional one may stay null after it, so nothing here may be called

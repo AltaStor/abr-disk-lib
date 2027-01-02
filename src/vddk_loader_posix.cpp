@@ -72,7 +72,7 @@ std::string Vddk::Loader::origin()
 const char* Vddk::Loader::searchHint()
 {
     return "No VDDK installation is on the library search path (LD_LIBRARY_PATH); "
-           "a launcher such as abr-vmdk-tool.sh is what puts one there.\n";
+           "a launcher such as abr-vmdk-tool.sh is what puts one there.";
 }
 
 void Vddk::Loader::close()

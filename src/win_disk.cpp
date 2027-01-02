@@ -11,9 +11,12 @@
 
 #include <algorithm>
 #include <cstring>
-#include <iostream>
+
+#include "disk_detail.h"
 
 namespace {
+
+using Disk::ErrorCode;
 
 // winioctl.h has these from the Windows 7 SDK on, but MinGW-w64's does not, so
 // the tool carries its own copy under names that cannot collide with either.
@@ -247,22 +250,22 @@ bool Win::allocatedRanges(const std::string& path, uint64_t size, std::vector<By
 
 Win::RawDisk::~RawDisk()
 {
-    close();
+    if (const Disk::Error error = close(); !error.ok()) {
+        Disk::Detail::warn(Disk::Detail::describe(error));
+    }
 
     if (m_pBuffer) {
         VirtualFree(m_pBuffer, 0, MEM_RELEASE);
     }
 }
 
-bool Win::RawDisk::adopt(Handle handle, const std::string& path, bool writable)
+Disk::Error Win::RawDisk::adopt(Handle handle, const std::string& path, bool writable)
 {
     m_handle = std::move(handle);
     m_path = path;
 
     if (!deviceSize(m_handle.get(), m_size)) {
-        std::cerr << "Error: '" << path << "' is not a disk or a volume: "
-                  << errorText(GetLastError()) << "\n";
-        return false;
+        return failed("'" + path + "' is not a disk or a volume", GetLastError());
     }
 
     // A device that answers neither query keeps the 512 every consumer of a
@@ -279,72 +282,68 @@ bool Win::RawDisk::adopt(Handle handle, const std::string& path, bool writable)
     // a write handle is about to be restored onto, and a size that is not a
     // whole number of sectors means the geometry above is not to be trusted.
     if (writable && m_size % m_geometry.sectorSize != 0) {
-        std::cerr << "Error: '" << path << "' holds " << m_size
-                  << " bytes, which is not a whole number of " << m_geometry.sectorSize
-                  << "-byte sectors\n";
-        return false;
+        return Disk::Error(ErrorCode::InvalidFormat,
+                           "'" + path + "' holds " + std::to_string(m_size)
+                               + " bytes, which is not a whole number of " + std::to_string(m_geometry.sectorSize)
+                               + "-byte sectors");
     }
-    return true;
+    return {};
 }
 
-bool Win::RawDisk::claim(bool giveBack)
+Disk::Error Win::RawDisk::claim(bool giveBack)
 {
     if (m_isVolume) {
         // The lock is what fails while files are open on the volume, so it is
         // taken first: dismounting without it would pull the file system out
         // from under whoever has them open.
         if (!control(m_handle.get(), FSCTL_LOCK_VOLUME)) {
-            std::cerr << "Error: failed to lock volume '" << m_path
-                      << "' for the restore: " << errorText(GetLastError())
-                      << "; close whatever has files open on it\n";
-            return false;
+            const DWORD error = GetLastError();
+            return Disk::Error(ErrorCode::IoError,
+                               "failed to lock volume '" + m_path + "' for the restore: " + errorText(error)
+                                   + "; close whatever has files open on it",
+                               error);
         }
         m_locked = true;
 
         if (!control(m_handle.get(), FSCTL_DISMOUNT_VOLUME)) {
-            std::cerr << "Error: failed to dismount volume '" << m_path
-                      << "': " << errorText(GetLastError()) << "\n";
-            return false;
+            return failed("failed to dismount volume '" + m_path + "'", GetLastError());
         }
-        return true;
+        return {};
     }
 
     GetDiskAttributes current = {};
     if (!query(m_handle.get(), kIoctlDiskGetDiskAttributes, current)) {
-        std::cerr << "Error: failed to read the attributes of disk '" << m_path
-                  << "': " << errorText(GetLastError()) << "\n";
-        return false;
+        return failed("failed to read the attributes of disk '" + m_path + "'", GetLastError());
     }
 
     if (current.Attributes & kDiskAttributeOffline) {
-        return true;
+        return {};
     }
 
     // Refused for the disk Windows runs from and for one holding a page file,
     // which is as it should be: neither is a restore target.
     if (!setOffline(m_handle.get(), true)) {
-        std::cerr << "Error: failed to take disk '" << m_path
-                  << "' offline for the restore: " << errorText(GetLastError()) << "\n";
-        return false;
+        return failed("failed to take disk '" + m_path + "' offline for the restore", GetLastError());
     }
     m_giveBackOnline = giveBack;
-    return true;
+    return {};
 }
 
-bool Win::RawDisk::checkAlignment(const char* op, uint64_t offset, uint32_t length) const
+Disk::Error Win::RawDisk::checkAlignment(const char* op, uint64_t offset, uint32_t length) const
 {
     if (offset % m_geometry.sectorSize != 0 || length % m_geometry.sectorSize != 0) {
-        std::cerr << "Error: unaligned disk " << op << " of " << length << " bytes at offset "
-                  << offset << " (sector size " << m_geometry.sectorSize << ")\n";
-        return false;
+        return Disk::Error(ErrorCode::InvalidArgument,
+                           "unaligned disk " + std::string(op) + " of " + std::to_string(length)
+                               + " bytes at offset " + std::to_string(offset) + " (sector size "
+                               + std::to_string(m_geometry.sectorSize) + ")");
     }
-    return true;
+    return {};
 }
 
-bool Win::RawDisk::reserve(uint32_t length)
+Disk::Error Win::RawDisk::reserve(uint32_t length)
 {
     if (length <= m_bufferSize) {
-        return true;
+        return {};
     }
 
     if (m_pBuffer) {
@@ -357,63 +356,67 @@ bool Win::RawDisk::reserve(uint32_t length)
     const uint32_t size = (length + kBufferGranularity - 1) / kBufferGranularity * kBufferGranularity;
     m_pBuffer = VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!m_pBuffer) {
-        std::cerr << "Error: failed to allocate a " << size << "-byte transfer buffer\n";
-        return false;
+        return failed("failed to allocate a " + std::to_string(size) + "-byte transfer buffer", GetLastError());
     }
     m_bufferSize = size;
-    return true;
+    return {};
 }
 
-bool Win::RawDisk::read(uint64_t offset, uint32_t length, void* pBuf)
+Disk::Error Win::RawDisk::read(uint64_t offset, uint32_t length, void* pBuf)
 {
-    if (!checkAlignment("read", offset, length) || !reserve(length)) {
-        return false;
+    if (Disk::Error error = checkAlignment("read", offset, length); !error.ok()) {
+        return error;
+    }
+    if (Disk::Error error = reserve(length); !error.ok()) {
+        return error;
     }
 
     const DWORD error = readAt(m_handle.get(), offset, m_pBuffer, length);
     if (error != ERROR_SUCCESS) {
-        std::cerr << "Error: failed to read " << length << " bytes at offset " << offset
-                  << " of '" << m_path << "': " << errorText(error) << "\n";
-        return false;
+        return failed("failed to read " + std::to_string(length) + " bytes at offset " + std::to_string(offset)
+                          + " of '" + m_path + "'",
+                      error);
     }
 
     std::memcpy(pBuf, m_pBuffer, length);
-    return true;
+    return {};
 }
 
-bool Win::RawDisk::write(uint64_t offset, uint32_t length, const void* pBuf)
+Disk::Error Win::RawDisk::write(uint64_t offset, uint32_t length, const void* pBuf)
 {
-    if (!checkAlignment("write", offset, length) || !reserve(length)) {
-        return false;
+    if (Disk::Error error = checkAlignment("write", offset, length); !error.ok()) {
+        return error;
+    }
+    if (Disk::Error error = reserve(length); !error.ok()) {
+        return error;
     }
 
     std::memcpy(m_pBuffer, pBuf, length);
 
     const DWORD error = writeAt(m_handle.get(), offset, m_pBuffer, length);
     if (error != ERROR_SUCCESS) {
-        std::cerr << "Error: failed to write " << length << " bytes at offset " << offset
-                  << " of '" << m_path << "': " << errorText(error) << "\n";
-        return false;
+        return failed("failed to write " + std::to_string(length) + " bytes at offset " + std::to_string(offset)
+                          + " of '" + m_path + "'",
+                      error);
     }
-    return true;
+    return {};
 }
 
-bool Win::RawDisk::flush()
+Disk::Error Win::RawDisk::flush()
 {
     if (!FlushFileBuffers(m_handle.get())) {
-        std::cerr << "Error: failed to flush '" << m_path << "': " << errorText(GetLastError()) << "\n";
-        return false;
+        return failed("failed to flush '" + m_path + "'", GetLastError());
     }
-    return true;
+    return {};
 }
 
-bool Win::RawDisk::close()
+Disk::Error Win::RawDisk::close()
 {
     if (!m_handle.valid()) {
-        return true;
+        return {};
     }
 
-    bool ok = true;
+    Disk::Error result;
 
     if (m_giveBackOnline) {
         m_giveBackOnline = false;
@@ -423,9 +426,11 @@ bool Win::RawDisk::close()
             // included, rather than as it was before the restore.
             control(m_handle.get(), IOCTL_DISK_UPDATE_PROPERTIES);
         } else {
-            std::cerr << "Error: failed to put disk '" << m_path << "' back online: "
-                    << errorText(GetLastError()) << "; bring it online in Disk Management\n";
-            ok = false;
+            const DWORD error = GetLastError();
+            result = Disk::Error(ErrorCode::IoError,
+                                 "failed to put disk '" + m_path + "' back online: " + errorText(error)
+                                     + "; bring it online in Disk Management",
+                                 error);
         }
     }
 
@@ -437,5 +442,5 @@ bool Win::RawDisk::close()
     }
 
     m_handle.close();
-    return ok;
+    return result;
 }

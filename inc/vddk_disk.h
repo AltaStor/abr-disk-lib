@@ -46,6 +46,8 @@ namespace Vddk
 
         // VDDK configuration file handed to VixDiskLib_InitEx, the same file VMware documents for its transport
         // and logging settings. Empty passes none, which is what VixDiskLib_Init did.
+        // LibreVDDK opens a disk for writing only when this file turns it on, with "OpenVddk.nbd.write = true" and
+        // "OpenVddk.hotadd.write = true". Otherwise DiskWriter::open() fails as not supported.
         std::string configFile;
     };
 
@@ -63,15 +65,16 @@ namespace Vddk
         Session(const Session&) = delete;
         Session& operator=(const Session&) = delete;
 
-        bool connect(const ConnectParams& params, bool readOnly);
+        // The VDDK has no way to end a connect, so no stop token is taken here.
+        Disk::Error connect(const ConnectParams& params, bool readOnly);
 
-        // DiskReader and DiskWriter below, opened on this session; null when
-        // the open failed.
+        // DiskReader and DiskWriter below, opened on this session; null, with the reason
+        // in `error`, when the open failed.
         std::unique_ptr<IDiskReader> openReader(const std::string& diskPath,
                                                 const std::string& changeId,
-                                                uint64_t queryChunkSize);
+                                                uint64_t queryChunkSize, Disk::Error& error);
 
-        std::unique_ptr<IDiskWriter> openWriter(const std::string& diskPath);
+        std::unique_ptr<IDiskWriter> openWriter(const std::string& diskPath, Disk::Error& error);
 
     private:
         friend class DiskReader;
@@ -108,15 +111,19 @@ namespace Vddk
         // needs a library built with the SOAP backend and a session with a host
         // and a "moref=" VM spec: a local VMDK has no changed areas to offer.
         // queryChunkSize is the allocated-block query granularity, in sectors.
-        bool open(Session& session, const std::string& diskPath, const std::string& changeId = {},
-                  uint64_t queryChunkSize = kDefaultQueryChunk);
+        Disk::Error open(Session& session, const std::string& diskPath, const std::string& changeId = {},
+                         uint64_t queryChunkSize = kDefaultQueryChunk);
 
+        void setStopToken(std::stop_token token) override;
         const DiskGeometry& geometry() const override;
-        bool dataRanges(std::vector<ByteRange>& ranges) override;
-        bool changeIdRefused() const override;
-        bool read(uint64_t offset, uint32_t length, void* pBuf) override;
+
+        // Asks vSphere for the changed areas, so it fails with ErrorCode::ChangeIdRefused when vSphere refuses the id.
+        Disk::Error dataRanges(std::vector<ByteRange>& ranges) override;
+
+        Disk::Error read(uint64_t offset, uint32_t length, void* pBuf) override;
 
     private:
+        std::stop_token m_stop;
         std::unique_ptr<IDiskReader> m_impl;
     };
 
@@ -128,14 +135,19 @@ namespace Vddk
         DiskWriter();
         ~DiskWriter() override;
 
-        bool open(Session& session, const std::string& diskPath);
+        // `blank` says that the disk was just created and reads as zeros everywhere, which the VDDK cannot tell.
+        // writeZeros() then sends nothing for the part that no write has reached yet.
+        Disk::Error open(Session& session, const std::string& diskPath, bool blank = false);
 
+        void setStopToken(std::stop_token token) override;
         const DiskGeometry& geometry() const override;
-        bool setImageSize(uint64_t byteSize) override;
-        bool write(uint64_t offset, uint32_t length, const void* pBuf) override;
-        bool finish() override;
+        Disk::Error setImageSize(uint64_t byteSize) override;
+        Disk::Error write(uint64_t offset, uint32_t length, const void* pBuf) override;
+        Disk::Error writeZeros(uint64_t offset, uint64_t length) override;
+        Disk::Error finish() override;
 
     private:
+        std::stop_token m_stop;
         std::unique_ptr<IDiskWriter> m_impl;
     };
 }

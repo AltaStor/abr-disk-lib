@@ -9,8 +9,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <iostream>
-#include <thread>
+#include <condition_variable>
+#include <mutex>
 
 #include "disk_detail.h"
 
@@ -25,11 +25,27 @@ constexpr uint64_t kMaxRequest = 32ull * 1024 * 1024;
 // How much one block status request asks about. It is a hint, and the server may answer for less.
 constexpr uint64_t kStatusRequest = 1ull << 30;
 
-bool nbdError(const char* what)
+// How often a wait for the server looks at the stop token.
+constexpr int kStopPollMs = 100;
+
+// What libnbd says about its last failed call, read right after that call.
+std::string lastMessage()
 {
     const char* message = nbd_get_error();
-    std::cerr << "Error: NBD " << what << " failed: " << (message ? message : "unknown error") << "\n";
-    return false;
+    return message ? message : "unknown error";
+}
+
+Disk::Error lastError(const std::string& what)
+{
+    const int code = nbd_get_errno();
+    const std::string message = what + ": " + lastMessage();
+    return code != 0 ? Disk::Error(Disk::ErrorCode::IoError, message, static_cast<uint64_t>(code))
+                     : Disk::Error(Disk::ErrorCode::IoError, message);
+}
+
+Disk::Error nbdError(const char* what)
+{
+    return lastError("NBD " + std::string(what) + " failed");
 }
 
 bool isUri(const std::string& server)
@@ -92,26 +108,34 @@ public:
     {
         if (m_handle) {
             // A clean disconnect where the connection is up; on one that never connected this fails, harmlessly.
-            nbd_shutdown(m_handle, 0);
+            // It waits for the server, so a connection that a stop has left in the middle of something is just closed.
+            if (!m_abandoned) {
+                nbd_shutdown(m_handle, 0);
+            }
             nbd_close(m_handle);
         }
     }
 
-    bool open(const ReaderParams& params);
+    Disk::Error open(const ReaderParams& params);
 
+    void setStopToken(std::stop_token token) override { m_stop = std::move(token); }
     const DiskGeometry& geometry() const override { return m_geometry; }
-    bool dataRanges(std::vector<ByteRange>& ranges) override;
-    bool read(uint64_t offset, uint32_t length, void* pBuf) override;
+    Disk::Error dataRanges(std::vector<ByteRange>& ranges) override;
+    Disk::Error read(uint64_t offset, uint32_t length, void* pBuf) override;
 
     ExportProperties m_properties;
     uint64_t m_discarded = 0;
 
 private:
-    bool connect(const ReaderParams& params);
-    void discard(uint64_t offset, uint64_t length);
-    void throttle(uint64_t bytes);
+    Disk::Error connect(const ReaderParams& params);
+    Disk::Error poll();
+    Disk::Error finishCommand(int64_t cookie, const char* what);
+    Disk::Error discard(uint64_t offset, uint64_t length);
+    Disk::Error throttle(uint64_t bytes);
 
     struct nbd_handle* m_handle = nullptr;
+    std::stop_token m_stop;
+    bool m_abandoned = false;
     DiskGeometry m_geometry;
     std::string m_requested;
     uint64_t m_maxRequest = kMaxRequest;
@@ -124,41 +148,82 @@ private:
     std::chrono::steady_clock::time_point m_start;
 };
 
-bool Nbd::DiskReader::Impl::connect(const ReaderParams& params)
+// Lets the connection go on for a moment. Fails with Cancelled once a stop was asked for, and leaves the connection
+// unusable then: what the server still owes is never collected.
+// A failed wait is left to the caller to word, as an error without a message of its own.
+Disk::Error Nbd::DiskReader::Impl::poll()
+{
+    if (m_stop.stop_requested()) {
+        m_abandoned = true;
+        return Disk::Detail::cancelled();
+    }
+    // Without a token there is nothing to look at, so the wait is for the server alone.
+    if (nbd_poll(m_handle, m_stop.stop_possible() ? kStopPollMs : -1) == -1) {
+        return Disk::Error(Disk::ErrorCode::IoError, {});
+    }
+    return {};
+}
+
+// Waits for the command that an asynchronous call has started, as libnbd's own synchronous calls do.
+// The buffer and the callback of a command that a stop has left behind are not touched any more:
+// libnbd works on them inside its calls only, and the next one closes the connection.
+Disk::Error Nbd::DiskReader::Impl::finishCommand(int64_t cookie, const char* what)
+{
+    if (cookie == -1) {
+        return nbdError(what);
+    }
+    for (;;) {
+        const int done = nbd_aio_command_completed(m_handle, static_cast<uint64_t>(cookie));
+        if (done == 1) {
+            return {};
+        }
+        if (done == -1) {
+            return nbdError(what);
+        }
+        if (Disk::Error waited = poll(); !waited.ok()) {
+            return waited.code() == Disk::ErrorCode::Cancelled ? waited : nbdError(what);
+        }
+    }
+}
+
+Disk::Error Nbd::DiskReader::Impl::connect(const ReaderParams& params)
 {
     const bool uri = isUri(params.server);
+    std::string what = "cannot connect to NBD server '" + params.server + "'";
     int result = 0;
 
     if (uri) {
-        result = nbd_connect_uri(m_handle, params.server.c_str());
+        result = nbd_aio_connect_uri(m_handle, params.server.c_str());
     } else if (nbd_set_export_name(m_handle, params.exportName.c_str()) == -1) {
         return nbdError("export name");
     } else {
-        result = nbd_connect_unix(m_handle, params.server.c_str());
+        what += ", export '" + params.exportName + "'";
+        result = nbd_aio_connect_unix(m_handle, params.server.c_str());
+    }
+    if (result == -1) {
+        return lastError(what);
     }
 
-    if (result == -1) {
-        const char* message = nbd_get_error();
-        std::cerr << "Error: cannot connect to NBD server '" << params.server << "'";
-        if (!uri) {
-            std::cerr << ", export '" << params.exportName << "'";
+    while (nbd_aio_is_connecting(m_handle) == 1) {
+        if (Disk::Error waited = poll(); !waited.ok()) {
+            return waited.code() == Disk::ErrorCode::Cancelled ? waited : lastError(what);
         }
-        std::cerr << ": " << (message ? message : "unknown error") << "\n";
-        return false;
     }
-    return true;
+    if (nbd_aio_is_ready(m_handle) != 1) {
+        return Disk::Error(Disk::ErrorCode::IoError, what + ": the server closed the connection");
+    }
+    return {};
 }
 
-bool Nbd::DiskReader::Impl::open(const ReaderParams& params)
+Disk::Error Nbd::DiskReader::Impl::open(const ReaderParams& params)
 {
     if (params.server.empty()) {
-        std::cerr << "Error: no NBD server given\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::InvalidArgument, "no NBD server given");
     }
     if (isUri(params.server) && !params.exportName.empty()) {
-        std::cerr << "Error: the NBD URI '" << params.server << "' names its own export; an export name goes with "
-                  << "a socket path\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::InvalidArgument,
+                           "the NBD URI '" + params.server + "' names its own export; an export name goes with "
+                           "a socket path");
     }
 
     m_handle = nbd_create();
@@ -173,8 +238,8 @@ bool Nbd::DiskReader::Impl::open(const ReaderParams& params)
         return nbdError("meta context request");
     }
 
-    if (!connect(params)) {
-        return false;
+    if (Disk::Error error = connect(params); !error.ok()) {
+        return error;
     }
 
     const int64_t size = nbd_get_size(m_handle);
@@ -182,9 +247,9 @@ bool Nbd::DiskReader::Impl::open(const ReaderParams& params)
         return nbdError("size query");
     }
     if (size % kSectorSize != 0) {
-        std::cerr << "Error: the NBD export holds " << size << " bytes, which is not a whole number of "
-                  << kSectorSize << "-byte sectors\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::InvalidFormat,
+                           "the NBD export holds " + std::to_string(size) + " bytes, which is not a whole number of "
+                               + std::to_string(kSectorSize) + "-byte sectors");
     }
     m_properties.size = static_cast<uint64_t>(size);
 
@@ -221,20 +286,20 @@ bool Nbd::DiskReader::Impl::open(const ReaderParams& params)
         m_properties.context = m_requested;
     } else if (!params.bitmap.empty()) {
         // An incremental read in full would be a full mislabelled as an incremental.
-        std::cerr << "Error: the NBD export offers no dirty bitmap '" << params.bitmap << "'\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::NotSupported,
+                           "the NBD export offers no dirty bitmap '" + params.bitmap + "'");
     }
 
     m_discard = params.discard;
     if (m_discard && (m_properties.readOnly || !m_properties.canTrim)) {
-        std::cerr << "Warning: the NBD export cannot discard, so ranges are kept after they are read\n";
+        Disk::Detail::warn("the NBD export cannot discard, so ranges are kept after they are read");
         m_discard = false;
     }
     m_bytesPerSecond = params.bytesPerSecond;
-    return true;
+    return {};
 }
 
-bool Nbd::DiskReader::Impl::dataRanges(std::vector<ByteRange>& ranges)
+Disk::Error Nbd::DiskReader::Impl::dataRanges(std::vector<ByteRange>& ranges)
 {
     ranges.clear();
 
@@ -243,7 +308,7 @@ bool Nbd::DiskReader::Impl::dataRanges(std::vector<ByteRange>& ranges)
         if (m_properties.size != 0) {
             ranges.push_back({0, m_properties.size});
         }
-        return true;
+        return {};
     }
 
     StatusWalk walk;
@@ -257,28 +322,31 @@ bool Nbd::DiskReader::Impl::dataRanges(std::vector<ByteRange>& ranges)
         walk.end = offset;
         nbd_extent64_callback callback = {collectExtents, &walk, nullptr};
 
-        if (nbd_block_status_64(m_handle, std::min(m_properties.size - offset, kStatusRequest), offset, callback, 0)
-            == -1) {
-            return nbdError("block status");
+        const int64_t cookie =
+            nbd_aio_block_status_64(m_handle, std::min(m_properties.size - offset, kStatusRequest), offset, callback,
+                                    nbd_completion_callback{}, 0);
+        if (Disk::Error error = finishCommand(cookie, "block status"); !error.ok()) {
+            return error;
         }
 
         // An answer that covers nothing would make the walk loop for ever.
         if (walk.end <= offset) {
-            std::cerr << "Error: the NBD server reported no block status for '" << m_properties.context
-                      << "' at offset " << offset << "\n";
-            return false;
+            return Disk::Error(Disk::ErrorCode::IoError,
+                               "the NBD server reported no block status for '" + m_properties.context + "' at offset "
+                                   + std::to_string(offset));
         }
         offset = walk.end;
     }
-    return true;
+    return {};
 }
 
-bool Nbd::DiskReader::Impl::read(uint64_t offset, uint32_t length, void* pBuf)
+Disk::Error Nbd::DiskReader::Impl::read(uint64_t offset, uint32_t length, void* pBuf)
 {
     if (offset > m_properties.size || length > m_properties.size - offset) {
-        std::cerr << "Error: a read of " << length << " bytes at offset " << offset << " is past the end of the "
-                  << "NBD export (" << m_properties.size << " bytes)\n";
-        return false;
+        return Disk::Error(Disk::ErrorCode::InvalidArgument,
+                           "a read of " + std::to_string(length) + " bytes at offset " + std::to_string(offset)
+                               + " is past the end of the NBD export (" + std::to_string(m_properties.size)
+                               + " bytes)");
     }
 
     if (m_bytesPerSecond != 0 && !m_started) {
@@ -289,63 +357,77 @@ bool Nbd::DiskReader::Impl::read(uint64_t offset, uint32_t length, void* pBuf)
     auto* pBytes = static_cast<uint8_t*>(pBuf);
     for (uint64_t done = 0; done < length;) {
         const uint64_t count = std::min<uint64_t>(length - done, m_maxRequest);
-        if (nbd_pread(m_handle, pBytes + done, count, offset + done, 0) == -1) {
-            return nbdError("read");
+        const int64_t cookie =
+            nbd_aio_pread(m_handle, pBytes + done, count, offset + done, nbd_completion_callback{}, 0);
+        if (Disk::Error error = finishCommand(cookie, "read"); !error.ok()) {
+            return error;
         }
         done += count;
     }
 
     if (m_discard) {
-        discard(offset, length);
+        if (Disk::Error error = discard(offset, length); !error.ok()) {
+            return error;
+        }
     }
-    throttle(length);
-    return true;
+    return throttle(length);
 }
 
 // The data is in the caller's buffer by now. A discard that fails costs only the space it would have freed, so it
-// is reported once and not tried again.
-void Nbd::DiskReader::Impl::discard(uint64_t offset, uint64_t length)
+// is reported once and not tried again. Only a stop ends the read with it.
+Disk::Error Nbd::DiskReader::Impl::discard(uint64_t offset, uint64_t length)
 {
     for (uint64_t done = 0; done < length;) {
         const uint64_t count = std::min(length - done, m_maxRequest);
-        if (nbd_trim(m_handle, count, offset + done, 0) == -1) {
-            const char* message = nbd_get_error();
-            std::cerr << "Warning: NBD discard failed, so ranges are kept from here on: "
-                      << (message ? message : "unknown error") << "\n";
+        const int64_t cookie = nbd_aio_trim(m_handle, count, offset + done, nbd_completion_callback{}, 0);
+        if (Disk::Error error = finishCommand(cookie, "discard"); !error.ok()) {
+            if (error.code() == Disk::ErrorCode::Cancelled) {
+                return error;
+            }
+            Disk::Detail::warn(error.message() + "; ranges are kept from here on");
             m_discard = false;
-            return;
+            return {};
         }
         done += count;
         m_discarded += count;
     }
+    return {};
 }
 
 // Waits while the reads are ahead of the rate limit.
-void Nbd::DiskReader::Impl::throttle(uint64_t bytes)
+Disk::Error Nbd::DiskReader::Impl::throttle(uint64_t bytes)
 {
     if (m_bytesPerSecond == 0) {
-        return;
+        return {};
     }
     m_throttled += bytes;
 
     const auto due = m_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                    std::chrono::duration<double>(static_cast<double>(m_throttled) / m_bytesPerSecond));
-    if (due > std::chrono::steady_clock::now()) {
-        std::this_thread::sleep_until(due);
-    }
+
+    // Nobody notifies it: the wait ends at its time or with a stop.
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::unique_lock lock(mutex);
+    wake.wait_until(lock, m_stop, due, [] { return false; });
+    return m_stop.stop_requested() ? Disk::Detail::cancelled() : Disk::Error();
 }
 
 Nbd::DiskReader::DiskReader() = default;
 Nbd::DiskReader::~DiskReader() = default;
 
-bool Nbd::DiskReader::open(const ReaderParams& params)
+Disk::Error Nbd::DiskReader::open(const ReaderParams& params)
 {
+    if (m_stop.stop_requested()) {
+        return Disk::Detail::cancelled();
+    }
     auto pImpl = std::make_unique<Impl>();
-    if (!pImpl->open(params)) {
-        return false;
+    pImpl->setStopToken(m_stop);
+    if (Disk::Error error = pImpl->open(params); !error.ok()) {
+        return error;
     }
     m_impl = std::move(pImpl);
-    return true;
+    return {};
 }
 
 const Nbd::ExportProperties& Nbd::DiskReader::properties() const
@@ -361,10 +443,11 @@ uint64_t Nbd::DiskReader::discardedBytes() const
 
 ABR_DISK_FORWARD_READER(Nbd::DiskReader)
 
-std::unique_ptr<Nbd::DiskReader> Nbd::openReader(const ReaderParams& params)
+std::unique_ptr<Nbd::DiskReader> Nbd::openReader(const ReaderParams& params, Disk::Error& error)
 {
     auto pReader = std::make_unique<DiskReader>();
-    if (!pReader->open(params)) {
+    error = pReader->open(params);
+    if (!error.ok()) {
         return nullptr;
     }
     return pReader;

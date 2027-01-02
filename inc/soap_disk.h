@@ -66,20 +66,21 @@ namespace Soap
         // diskPath is "[datastore] dir/name.vmdk", the disk's file or one of its snapshot chain.
         // changeId restricts dataRanges() to what changed since that change tracking id, and then needs changed
         // block tracking on the VM; empty reads the allocated blocks, or the whole disk without tracking.
-        bool open(const ConnectParams& params, const std::string& diskPath, const std::string& changeId = {});
+        // The changes are asked for here, so it is the open that fails with ErrorCode::ChangeIdRefused.
+        Disk::Error open(const ConnectParams& params, const std::string& diskPath, const std::string& changeId = {});
 
+        void setStopToken(std::stop_token token) override;
         const DiskGeometry& geometry() const override;
-        bool dataRanges(std::vector<ByteRange>& ranges) override;
-        bool changeIdRefused() const override;
-        bool read(uint64_t offset, uint32_t length, void* pBuf) override;
+        Disk::Error dataRanges(std::vector<ByteRange>& ranges) override;
+        Disk::Error read(uint64_t offset, uint32_t length, void* pBuf) override;
 
         // The change id the next incremental is taken against; empty without change tracking.
         const std::string& nextChangeId() const;
 
     private:
         class Impl;
+        std::stop_token m_stop;
         std::unique_ptr<Impl> m_impl;
-        bool m_changeIdRefused = false;
     };
 
     //
@@ -103,22 +104,37 @@ namespace Soap
         ~DiskWriter() override;
 
         // sizeBytes is the size a new disk is created with; an overwritten disk keeps its own.
-        bool open(const ConnectParams& params, const std::string& vmdk, uint64_t sizeBytes);
+        Disk::Error open(const ConnectParams& params, const std::string& vmdk, uint64_t sizeBytes);
+
+        void setStopToken(std::stop_token token) override;
 
         // Whether this restore creates the disk rather than overwriting one.
         bool creates() const;
 
         // A new disk has no geometry of its own until it is created, so it answers with a zeroed one.
         const DiskGeometry& geometry() const override;
-        bool setImageSize(uint64_t byteSize) override;
-        bool write(uint64_t offset, uint32_t length, const void* pBuf) override;
+        Disk::Error setImageSize(uint64_t byteSize) override;
+        Disk::Error write(uint64_t offset, uint32_t length, const void* pBuf) override;
+
+        // It has to ascend as the writes do. A new disk is sent nothing for it, other than what keeps the upload
+        // from being dropped as idle. An overwritten one is sent whole, zeros included.
+        Disk::Error writeZeros(uint64_t offset, uint64_t length) override;
 
         // Ends the upload and attaches or places the disk. Without it the destructor removes whatever a new disk
         // left behind; an overwritten disk stays partly written until a restore of it succeeds.
-        bool finish() override;
+        // A stop counts until the last of the data is there. The change tracking reset or the attach that follows
+        // is carried out to its end.
+        Disk::Error finish() override;
 
     private:
+        std::stop_token m_stop;
         // One of the three ways above.
         std::unique_ptr<Detail::WriterImpl> m_impl;
     };
+
+    // Sends vsphere-soap-lib's own log to the sink of Disk::setMessageSink(), its errors as warnings: the error
+    // that counts is the one a call returns.
+    // Only on request, since that library has one log for the process, and a program that uses it itself has
+    // given it a sink already. Without a sink of anyone's it writes warnings to stderr.
+    void forwardLibraryLog();
 }

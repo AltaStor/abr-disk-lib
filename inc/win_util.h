@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include "disk_error.h"
+
 namespace Win
 {
     // The tool keeps every string in UTF-8 -- the command line, paths, messages,
@@ -25,6 +27,9 @@ namespace Win
     // since what the tool prints ends up in a backup server's logs; otherwise in
     // the system's own language.
     std::string errorText(DWORD code);
+
+    // "<what>: <the system's reason>", with the system's code.
+    Disk::Error failed(const std::string& what, DWORD code);
 
     // The command line, one argument per entry, in UTF-8. Read in its wide form
     // so that no argument is squeezed through the ANSI code page on the way in.
